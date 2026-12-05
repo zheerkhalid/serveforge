@@ -23,6 +23,7 @@ pub mod server;
 pub mod session;
 pub mod sftp;
 pub mod sites;
+pub mod sshkey;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

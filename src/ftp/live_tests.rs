@@ -107,6 +107,50 @@ fn sftp_live() {
 }
 
 #[test]
+#[ignore = "needs the atmoz/sftp container on 127.0.0.1:12222 with src/ftp/testdata/k_plain.pub and k_enc.pub in /home/sftptest/.ssh/keys"]
+fn sftp_ed25519_key_live() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ftp/testdata");
+    let mut p = params(Protocol::Sftp, 12222, "sftptest");
+    p.password.clear();
+    let trust = {
+        let probe = Trust { known: KnownHosts::load(&super::test_dir("live-kh-key").join("kh.json")), once: None };
+        let mut q = p.clone();
+        q.key_file = data.join("k_plain").to_string_lossy().to_string();
+        match client::connect(&q, &probe) {
+            Err(Error::Trust(r)) => Trust { known: probe.known, once: Some(r.fingerprint) },
+            Err(e) => panic!("expected a trust question, got {e}"),
+            Ok(_) => panic!("expected a trust question"),
+        }
+    };
+    // New-format Ed25519 keys, plain and with a passphrase: no password at all.
+    for (file, pass) in [("k_plain", ""), ("k_enc", "Inv3nted-Pass")] {
+        let mut q = p.clone();
+        q.key_file = data.join(file).to_string_lossy().to_string();
+        q.passphrase = pass.into();
+        let mut c = client::connect(&q, &trust).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let home = c.pwd().unwrap();
+        assert!(c.list(&format!("{}/upload", home.trim_end_matches('/'))).is_ok());
+        c.close();
+    }
+    // A wrong passphrase and a new-format RSA key are refused with a plain reason.
+    let mut q = p.clone();
+    q.key_file = data.join("k_enc").to_string_lossy().to_string();
+    q.passphrase = "wrong".into();
+    match client::connect(&q, &trust) {
+        Err(Error::Auth(m)) => assert!(m.contains("passphrase of the key is not right"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a wrong passphrase must not log in"),
+    }
+    q.key_file = data.join("k_rsa").to_string_lossy().to_string();
+    q.passphrase.clear();
+    match client::connect(&q, &trust) {
+        Err(Error::Auth(m)) => assert!(m.contains("ssh-keygen -p -m PEM"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("the RSA key is not registered on the server"),
+    }
+}
+
+#[test]
 #[ignore = "needs the pyftpdlib FTPS server on 127.0.0.1:12121"]
 fn ftps_explicit_live() {
     for passive in [true, false] {

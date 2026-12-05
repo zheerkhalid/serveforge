@@ -1742,7 +1742,7 @@ impl FtpView {
             });
             if ed.site.protocol == Protocol::Sftp {
                 form_row(ui, lw, "Private key", |ui| {
-                    widgets::text_box(ui, &mut ed.site.key_file, fw - 110.0, "Optional: a key file (PEM)");
+                    widgets::text_box(ui, &mut ed.site.key_file, fw - 110.0, "Optional: a key file (Ed25519, or RSA in PEM)");
                     if widgets::small_button_enabled(ui, "Browse…", !sh.screenshot).clicked() {
                         if let Some(f) = rfd::FileDialog::new().set_title("Private key").pick_file() {
                             ed.site.key_file = f.to_string_lossy().into_owned();
