@@ -867,7 +867,7 @@ pub fn adminer_index(plan: &Plan, adminer_php: &Path, password: &str, pg_passwor
 ";
     php += "    $base = class_exists('Adminer\\Adminer') ? '\\Adminer\\Adminer' : '\\Adminer';
 ";
-    php += "    eval('class ServeForgeAdminer extends ' . $base . ' { function login($l, $p) { return true; } }');
+    php += "    eval('class ServeForgeAdminer extends ' . $base . ' { function login($l, $p) { return true; } function verifyLoginToken() { return false; } }');
 ";
     php += "    return new ServeForgeAdminer;
 }
