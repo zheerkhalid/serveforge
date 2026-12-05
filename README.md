@@ -195,9 +195,13 @@ ServeForge.exe --demo                                  invented data, changes no
 
 - **`*.localhost` works in browsers.** Browsers send every `*.localhost` name to this PC by themselves. Command-line tools such as `curl` may not; use `localhost` with a `Host` header there, or switch to `.test` addresses, which go through the hosts file.
 - **Port 80 and 443.** If another program already uses them, ServeForge shows which one and offers a free port. It never stops other programs.
-- **HTTPS trust is your choice.** The certificate authority is made on your PC, its private key is encrypted for your Windows user, and it is added to your user's trusted roots only after you confirm. Removing trust is one click. (`curl` on Windows checks certificate revocation; add `--ssl-no-revoke` for local sites.)
+- **HTTPS trust is your choice.** The certificate authority is made on your PC, and its private key is encrypted for your Windows user. It is added to your user's trusted roots only after you confirm, and removing trust is one click. Since 1.1.0 it can only sign local names (`localhost`, `*.localhost`, `*.test`, 127.0.0.1, ::1). A CA made by 1.0.0 has no such limit: remove trust, delete the `ssl` folder and trust again to replace it.
+- **`curl` and local HTTPS.** `curl` on Windows asks Windows to check certificate revocation, which a local CA cannot answer. Add `--ssl-no-revoke` (or `--ssl-revoke-best-effort`) for local sites; browsers are not affected.
 - **Redis** for Windows is the 5.0 port, the last Windows build under the BSD licence. Newer Redis versions have a different licence and no official Windows build.
-- **phpMyAdmin and Adminer** only answer requests from this PC, even when LAN sharing is on.
+- **phpMyAdmin and Adminer** only answer requests from this PC, addressed to `localhost`, `127.0.0.1` or `[::1]`, even when LAN sharing is on. Web pages that point their own name at 127.0.0.1 (DNS rebinding) cannot reach them.
+- **Databases stop cleanly when Windows signs out or shuts down**, as long as ServeForge is open (in the window or the notification area). If you close ServeForge and leave the databases running, stop them before signing out, or use the Windows-service mode.
+- **Upgrading MariaDB or MySQL** keeps your databases: the newer version starts from a copy of the older version's data. PostgreSQL major versions keep separate data; move databases with export and import.
+- **Folders with Kurdish, Arabic or other non-ASCII names** work for the stack folder and for sites. Sites get `xn--...localhost` addresses, which browsers show in the original letters. PHP gets ASCII paths through 8.3 names or junctions in `%LOCALAPPDATA%\ServeForge\ascii`.
 - **Nothing is sent anywhere.** No telemetry. The only network requests are the downloads you start and the catalog update check.
 - Generated configuration files can be edited. ServeForge notices the edit and keeps your version until you choose "Reset to default".
 
