@@ -216,6 +216,7 @@ impl Controller {
         }
         // Finished installs.
         let mut finished = false;
+        let mut failures = Vec::new();
         self.installs.retain(|(id, v, job)| {
             if job.is_finished() {
                 finished = true;
@@ -226,7 +227,9 @@ impl Controller {
                             settings_changed = true;
                         }
                     }
-                    installer::Stage::Failed(_) | installer::Stage::Cancelled => {}
+                    installer::Stage::Failed(e) => {
+                        failures.push(format!("{id} {v} could not be installed: {e}"));
+                    }
                     _ => {}
                 }
                 false
@@ -234,6 +237,9 @@ impl Controller {
                 true
             }
         });
+        for f in failures {
+            self.notes.push((f, true));
+        }
         if finished {
             self.refresh_plan(settings);
         }

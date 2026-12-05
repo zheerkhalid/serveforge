@@ -687,6 +687,29 @@ fn start_postgres(layout: &Layout, svc: &Service, data: &Path, port: u16) -> Res
 
 /// Stops a service: politely first, then by ending its processes.
 pub fn stop(ctx: &Ctx, svc: &Service) -> Result<(), String> {
+    let r = stop_recorded(ctx, svc);
+    // Workers that lost their record (for example after a failed start) but are
+    // the stack's own programs and still hold this service's ports.
+    let layout = &ctx.plan.layout;
+    let mut swept = false;
+    for port in &svc.ports {
+        if let Some(pid) = stack_owner(layout, *port) {
+            if pid != std::process::id() && !matches!(svc.kind, Kind::Mail) {
+                sys::terminate_tree(pid);
+                swept = true;
+            }
+        }
+    }
+    if swept {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) && svc.ports.iter().any(|p| stack_owner(layout, *p).is_some()) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    r
+}
+
+fn stop_recorded(ctx: &Ctx, svc: &Service) -> Result<(), String> {
     let layout = &ctx.plan.layout;
     let Some(rec) = load_record(layout, &svc.id) else {
         return Ok(());

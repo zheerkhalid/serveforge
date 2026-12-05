@@ -274,11 +274,20 @@ impl Conn {
         match self.engine {
             Engine::Postgres => self.exec(None, &format!("ALTER ROLE postgres PASSWORD {}", pg_str(new))),
             _ => {
+                // One statement for every local root account: after the first
+                // change a new connection would need the new password.
                 let hosts = self.query(None, "SELECT host FROM mysql.user WHERE user = 'root'")?;
-                for h in hosts.rows.into_iter().filter_map(|r| r.into_iter().next().flatten()) {
-                    self.exec(None, &format!("ALTER USER 'root'@{} IDENTIFIED BY {}", my_str(&h), my_str(new)))?;
+                let sql: Vec<String> = hosts
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next().flatten())
+                    .filter(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1"))
+                    .map(|h| format!("ALTER USER 'root'@{} IDENTIFIED BY {}", my_str(&h), my_str(new)))
+                    .collect();
+                if sql.is_empty() {
+                    return Err("The root account was not found.".into());
                 }
-                Ok(())
+                self.exec(None, &sql.join("; "))
             }
         }
     }

@@ -22,7 +22,7 @@ pub const INSTALLED: &[(&str, &str)] = &[
     ("php", "8.4.28"),
     ("php", "8.3.37"),
     ("php", "7.4.33"),
-    ("xdebug", "3.5.3"),
+    ("xdebug", "3.5.3-php8.4"),
     ("mariadb", "11.8.10"),
     ("postgresql", "18.7"),
     ("redis", "5.0.14.1"),
