@@ -59,6 +59,8 @@ pub enum Command {
     Paths,
     Db(Vec<String>),
     Selftest,
+    /// Used by the uninstaller: removes the "start when I sign in" entry if it is ours.
+    RemoveLoginEntry,
     RunMail { dir: PathBuf, smtp: u16, web: u16, keep: u32 },
     HostsApply(PathBuf),
 }
@@ -128,6 +130,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Command::SetPort { name: rest[0].clone(), port }
         }
         "--selftest" => Command::Selftest,
+        "--remove-login-entry" => Command::RemoveLoginEntry,
         "--run-mail" => {
             let mut dir = None;
             let (mut smtp, mut web, mut keep) = (1025u16, 8025u16, 2000u32);
@@ -251,6 +254,14 @@ fn run_inner(c: Command) -> Result<i32, String> {
             }
         },
         Command::Selftest => Ok(crate::selftest::run()),
+        Command::RemoveLoginEntry => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut key = crate::startup::RegistryRunKey;
+            if crate::startup::is_enabled(&key, &exe) {
+                crate::startup::set_enabled(&mut key, &exe, false)?;
+            }
+            Ok(0)
+        }
         Command::Db(args) => db_command(&args),
         Command::Paths => {
             let e = env();
