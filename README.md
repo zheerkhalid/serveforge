@@ -13,7 +13,7 @@ Run Apache or nginx, several PHP versions side by side, MariaDB, MySQL, PostgreS
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-2DD4BF?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-@EXE_MB@%20MB-0F766E?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-8.2%20MB-0F766E?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ Run Apache or nginx, several PHP versions side by side, MariaDB, MySQL, PostgreS
   <img alt="Databases" src="https://img.shields.io/badge/MariaDB%20%C2%B7%20MySQL%20%C2%B7%20PostgreSQL%20%C2%B7%20Redis-1F7FC4?style=flat-square" />
   <img alt="Downloads verified" src="https://img.shields.io/badge/downloads-SHA--256%20verified-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-@TESTS@%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-146%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -168,7 +168,7 @@ Run Apache or nginx, several PHP versions side by side, MariaDB, MySQL, PostgreS
 | File | What it is |
 |---|---|
 | [`ServeForge-Setup.exe`](https://github.com/zheerkhalid/serveforge/releases/latest/download/ServeForge-Setup.exe) | Installer for the current user. No administrator rights needed |
-| [`ServeForge-@VERSION@-portable-x64.zip`](https://github.com/zheerkhalid/serveforge/releases/latest) | Portable: unzip anywhere. Components, sites and databases stay in the `data` folder next to the EXE |
+| [`ServeForge-1.0.0-portable-x64.zip`](https://github.com/zheerkhalid/serveforge/releases/latest) | Portable: unzip anywhere. Components, sites and databases stay in the `data` folder next to the EXE |
 | [`ServeForge.exe`](https://github.com/zheerkhalid/serveforge/releases/latest/download/ServeForge.exe) | The program on its own; data goes to `%LOCALAPPDATA%\ServeForge` |
 
 Windows 10 or 11, 64-bit. The installer is small because nothing is bundled: on first start ServeForge offers a recommended set (Apache, PHP, MariaDB, phpMyAdmin, Adminer, Composer) and downloads it from the official sources.
