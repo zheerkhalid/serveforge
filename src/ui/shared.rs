@@ -34,6 +34,8 @@ pub struct Shared {
     /// the part after ':' into `focus` for the target page to take.
     pub goto: Option<String>,
     pub focus: Option<String>,
+    /// Unread mails in the catcher (set by the app every frame).
+    pub unread_mail: usize,
 }
 
 impl Shared {

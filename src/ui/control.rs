@@ -74,7 +74,7 @@ impl Controller {
         let plan = if demo { super::demo::plan() } else { Plan::build(&Layout::from_settings(settings, &app_dir), settings) };
         let layout = plan.layout.clone();
         let own_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ServeForge.exe"));
-        let services = services::services(&plan, &own_exe);
+        let services = if demo { super::demo::services(&plan, &own_exe) } else { services::services(&plan, &own_exe) };
         let status = if demo { super::demo::statuses(&services) } else { HashMap::new() };
         let (tx, rx) = channel();
         let shared_services = Arc::new(Mutex::new((layout, services.clone())));

@@ -162,6 +162,7 @@ impl App {
             search: String::new(),
             toasts: Vec::new(),
             goto: None,
+            unread_mail: 0,
             focus: None,
         };
         let mail = MailView::new(&sh);
@@ -475,6 +476,7 @@ impl App {
 
     /// Controller messages, service autostart, settings that changed elsewhere.
     fn pump(&mut self, ctx: &egui::Context) {
+        self.sh.unread_mail = self.mail.badge().unwrap_or(0);
         if self.ctl.pump(&mut self.sh.settings, ctx) {
             self.sh.touch_settings();
         }
@@ -508,7 +510,7 @@ impl App {
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
-        if self.sh.demo || self.shot.is_some() {
+        if self.sh.demo || self.sh.screenshot {
             return;
         }
         if self.tray.is_none() {
@@ -568,7 +570,7 @@ impl App {
     /// Closing the window: to the notification area when asked; otherwise
     /// ask once whether to stop the running services (unless a setting decides).
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if self.sh.demo || self.shot.is_some() {
+        if self.sh.demo || self.sh.screenshot {
             return;
         }
         if !ctx.input(|i| i.viewport().close_requested()) {

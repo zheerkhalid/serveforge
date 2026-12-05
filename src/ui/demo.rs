@@ -108,6 +108,28 @@ pub fn plan() -> Plan {
     plan
 }
 
+/// The service list: the plan's web services plus invented database services
+/// (the real list finds databases on disk).
+pub fn services(plan: &Plan, own_exe: &std::path::Path) -> Vec<Service> {
+    use crate::services::Kind;
+    let mut services = crate::services::services(plan, own_exe);
+    let at = services.iter().position(|s| s.id == "mail").unwrap_or(services.len());
+    let p = &plan.settings.ports;
+    let extra = [
+        ("mariadb", "MariaDB", Kind::MariaDb, "11.8.10", "mariadb", "bin\\mariadbd.exe", p.mysql, "mariadb"),
+        ("postgres", "PostgreSQL", Kind::Postgres, "18.7", "postgresql", "bin\\postgres.exe", p.postgres, "postgres"),
+        ("redis", "Redis", Kind::Redis, "5.0.14.1", "redis", "redis-server.exe", p.redis, "redis"),
+    ];
+    for (id, label, kind, ver, comp, exe, port, group) in extra.into_iter().rev() {
+        let dir = plan.layout.component_version(comp, ver);
+        services.insert(
+            at,
+            Service { id: id.into(), label: label.into(), kind, version: ver.into(), exe: dir.join(exe), dir, ports: vec![port], group },
+        );
+    }
+    services
+}
+
 /// Running services with plausible numbers. Redis is left stopped.
 pub fn statuses(services: &[Service]) -> HashMap<String, Status> {
     let now = crate::sys::now_unix();
