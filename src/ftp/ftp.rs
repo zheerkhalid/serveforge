@@ -92,6 +92,10 @@ impl From<std::io::Error> for Fail {
 
 fn tls_wrap(tcp: TcpStream, domain: &str, mode: &TlsMode) -> std::result::Result<TlsStream<TcpStream>, Fail> {
     let mut b = TlsConnector::builder();
+    // TLS 1.2 at most: with TLS 1.3, SChannel data connections stalled
+    // mid-upload when several FTPS connections were open at once (seen
+    // against pyftpdlib/OpenSSL). TLS 1.2 is what FTP servers support best.
+    b.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
     if *mode != TlsMode::Verify {
         b.danger_accept_invalid_certs(true);
         b.danger_accept_invalid_hostnames(true);

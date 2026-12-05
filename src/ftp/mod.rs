@@ -15,6 +15,8 @@ pub mod demo;
 pub mod ftp;
 pub mod known_hosts;
 pub mod listing;
+#[cfg(test)]
+mod live_tests;
 pub mod queue;
 pub mod server;
 pub mod session;
