@@ -420,8 +420,10 @@ pub(super) fn handle(req: &Request, store: &Store, port: u16) -> Response {
                     HTML_CSP_LOCAL
                 };
                 Response::new(200, "text/html; charset=utf-8", body)
+                    // No X-Frame-Options: the sandbox makes the frame's origin
+                    // opaque, and SAMEORIGIN would then block it everywhere.
+                    // `frame-ancestors 'self'` in the policy does the job.
                     .with("Content-Security-Policy", csp)
-                    .with("X-Frame-Options", "SAMEORIGIN")
             }
             None => Response::error(404, "This mail has no HTML version."),
         },

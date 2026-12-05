@@ -228,10 +228,12 @@ pub fn parse(raw: &[u8]) -> Detail {
         _ => String::new(),
     };
     d.summary.snippet = ellipsize(&squash(&body), 160);
-    d.summary.has_attachments = d
-        .attachments
-        .iter()
-        .any(|a| !(a.inline && a.content_id.is_some() && a.mime.starts_with("image/")));
+    // Pictures shown inside the HTML (by `cid:`) do not count as attachments.
+    let html_lower = d.html.as_deref().unwrap_or("").to_ascii_lowercase();
+    d.summary.has_attachments = d.attachments.iter().any(|a| match &a.content_id {
+        Some(cid) => !html_lower.contains(&format!("cid:{}", cid.to_ascii_lowercase())),
+        None => true,
+    });
     d.remote_content = d.html.as_deref().is_some_and(has_remote_content);
     d
 }
