@@ -20,6 +20,14 @@ pub enum Cmd {
     Delete(Vec<(String, bool)>),
     Rename(String, String),
     Chmod(String, u32),
+    /// Compares a local and a remote folder with their subfolders for
+    /// "Upload / Download newer"; answered with [`Event::SyncPlan`].
+    PlanSync {
+        local: std::path::PathBuf,
+        remote: String,
+        upload: bool,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     Disconnect,
 }
 
@@ -31,6 +39,8 @@ pub enum Event {
     Listing { path: String, entries: Vec<Entry> },
     /// A change succeeded; the folder should be listed again.
     Changed(String),
+    /// What a recursive compare found.
+    SyncPlan { upload: bool, plan: super::SyncPlan },
     /// A request failed; the connection is still usable.
     Failed(String),
     /// The server's identity needs the user's decision.
@@ -220,6 +230,11 @@ fn run(c: &mut dyn Remote, cmd: &Cmd) -> client::Result<Event> {
             c.chmod(path, *mode)?;
             Event::Changed(path.clone())
         }
+        Cmd::PlanSync { local, remote, upload, cancel } => match super::plan_sync(c, local, remote, *upload, cancel) {
+            Ok(plan) => Event::SyncPlan { upload: *upload, plan },
+            Err(Error::Aborted) => Event::Failed("The comparison was stopped.".into()),
+            Err(e) => return Err(e),
+        },
         Cmd::Connect { .. } | Cmd::Disconnect => Event::Changed(String::new()),
     })
 }

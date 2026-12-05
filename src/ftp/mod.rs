@@ -272,6 +272,100 @@ pub fn compare_listings(this: &[Entry], other: &[Entry], slack: i64) -> std::col
     out
 }
 
+/// One thing to transfer for "Upload / Download newer" with subfolders: a
+/// file that is missing or newer on the other side, or a whole folder that is
+/// missing there (the queue then transfers its content).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncItem {
+    pub local: PathBuf,
+    pub remote: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// What a recursive compare found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    pub items: Vec<SyncItem>,
+    /// Folders compared (both sides listed).
+    pub folders: usize,
+    /// The depth or entry limit was reached; deeper content was not compared.
+    pub truncated: bool,
+}
+
+/// Folders deeper than this below the start are not compared.
+pub const SYNC_MAX_DEPTH: usize = 16;
+/// At most this many entries (both sides together) are looked at.
+pub const SYNC_MAX_ENTRIES: usize = 50_000;
+
+/// Compares `local_root` and `remote_root` with all their subfolders and
+/// lists what "upload newer" (`upload`) or "download newer" would transfer.
+/// Linked folders are not followed. `cancel` stops it between folders.
+pub fn plan_sync(
+    remote: &mut dyn client::Remote,
+    local_root: &Path,
+    remote_root: &str,
+    upload: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> client::Result<SyncPlan> {
+    plan_sync_limited(remote, local_root, remote_root, upload, cancel, SYNC_MAX_DEPTH, SYNC_MAX_ENTRIES)
+}
+
+fn plan_sync_limited(
+    remote: &mut dyn client::Remote,
+    local_root: &Path,
+    remote_root: &str,
+    upload: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_depth: usize,
+    max_entries: usize,
+) -> client::Result<SyncPlan> {
+    use std::sync::atomic::Ordering;
+    let mut plan = SyncPlan::default();
+    let mut seen = 0usize;
+    let mut stack = vec![(local_root.to_path_buf(), remote_root.to_string(), 0usize)];
+    while let Some((ldir, rdir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(client::Error::Aborted);
+        }
+        let local = list_local(&ldir)
+            .map_err(|e| client::Error::Remote(format!("Could not read {}: {e}", ldir.display())))?;
+        let remote_list = remote.list(&rdir)?;
+        plan.folders += 1;
+        seen += local.len() + remote_list.len();
+        let (src, dst) = if upload { (&local, &remote_list) } else { (&remote_list, &local) };
+        let marks = compare_listings(src, dst, 120);
+        let mut names: Vec<&Entry> = src.iter().collect();
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in names {
+            let (lpath, rpath) = (ldir.join(&e.name), rjoin(&rdir, &e.name));
+            if e.is_dir {
+                match dst.iter().find(|d| d.name == e.name) {
+                    None => plan.items.push(SyncItem { local: lpath, remote: rpath, is_dir: true, size: 0 }),
+                    Some(d) if d.is_dir && !e.is_link && !d.is_link => {
+                        if depth + 1 > max_depth {
+                            plan.truncated = true;
+                        } else {
+                            stack.push((lpath, rpath, depth + 1));
+                        }
+                    }
+                    // A file on the other side with a folder's name, or a link: left alone.
+                    Some(_) => {}
+                }
+            } else if matches!(marks.get(&e.name), Some(Diff::Only | Diff::Newer))
+                && !dst.iter().any(|d| d.is_dir && d.name == e.name)
+            {
+                plan.items.push(SyncItem { local: lpath, remote: rpath, is_dir: false, size: e.size });
+            }
+        }
+        if seen > max_entries {
+            plan.truncated |= !stack.is_empty();
+            break;
+        }
+    }
+    Ok(plan)
+}
+
 /// A fresh scratch folder for tests: under `SF_TEST_TMP` when set, else the temp folder.
 #[cfg(test)]
 pub(crate) fn test_dir(tag: &str) -> PathBuf {
@@ -286,6 +380,86 @@ pub(crate) fn test_dir(tag: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_at(path: &Path, data: &[u8], unix: i64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn recursive_sync_plan_against_local_server() {
+        use std::sync::atomic::AtomicBool;
+        let base = test_dir("sync");
+        let (local, served) = (base.join("local"), base.join("served"));
+        let (old, new) = (1_700_000_000, 1_700_100_000);
+        // Same on both sides.
+        write_at(&local.join("same.txt"), b"x", old);
+        write_at(&served.join("same.txt"), b"x", old);
+        // Newer here, deeper down; older here; only here; a whole folder only here.
+        write_at(&local.join("a/b/c/deep.php"), b"new", new);
+        write_at(&served.join("a/b/c/deep.php"), b"old", old);
+        write_at(&local.join("a/older.css"), b"o", old);
+        write_at(&served.join("a/older.css"), b"n", new);
+        write_at(&local.join("a/b/only here.js"), b"1", new);
+        write_at(&local.join("new folder/x.txt"), b"1", new);
+        write_at(&served.join("only there/y.txt"), b"1", new);
+        // A file here where the other side has a folder: left alone.
+        write_at(&local.join("clash"), b"1", new);
+        std::fs::create_dir_all(served.join("clash")).unwrap();
+
+        let mut server = server::FtpServer::start(server::ServerConfig {
+            root: served.clone(),
+            user: "tester".into(),
+            password: "Inv3nted-Pass".into(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+        })
+        .unwrap();
+        let p = client::ConnectParams {
+            protocol: Protocol::Ftp,
+            host: "127.0.0.1".into(),
+            port: server.addr().port(),
+            user: "tester".into(),
+            password: "Inv3nted-Pass".into(),
+            passive: true,
+            timeout_secs: 10,
+            ..client::ConnectParams::default()
+        };
+        let mut c = client::connect(&p, &known_hosts::Trust::default()).unwrap();
+        let no = AtomicBool::new(false);
+
+        let up = plan_sync(c.as_mut(), &local, "/", true, &no).unwrap();
+        let got: Vec<(String, bool)> = up.items.iter().map(|i| (i.remote.clone(), i.is_dir)).collect();
+        let mut want = vec![
+            ("/a/b/c/deep.php".to_string(), false),
+            ("/a/b/only here.js".to_string(), false),
+            ("/new folder".to_string(), true),
+        ];
+        let mut got_sorted = got.clone();
+        got_sorted.sort();
+        want.sort();
+        assert_eq!(got_sorted, want);
+        assert!(!up.truncated);
+        assert!(up.items.iter().any(|i| i.local == local.join("a").join("b").join("c").join("deep.php")));
+
+        let down = plan_sync(c.as_mut(), &local, "/", false, &no).unwrap();
+        let mut got: Vec<String> = down.items.iter().map(|i| i.remote.clone()).collect();
+        got.sort();
+        assert_eq!(got, vec!["/a/older.css".to_string(), "/only there".to_string()]);
+
+        // Limits: depth 1 stops before a/b; the plan says it was cut short.
+        let shallow = plan_sync_limited(c.as_mut(), &local, "/", true, &no, 1, SYNC_MAX_ENTRIES).unwrap();
+        assert!(shallow.truncated);
+        assert!(shallow.items.iter().all(|i| !i.remote.starts_with("/a/b/")));
+        // Cancel.
+        let stop = AtomicBool::new(true);
+        assert!(matches!(plan_sync(c.as_mut(), &local, "/", true, &stop), Err(client::Error::Aborted)));
+        c.close();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn remote_paths() {
