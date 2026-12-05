@@ -195,7 +195,7 @@ ServeForge.exe --demo                                  invented data, changes no
 
 - **`*.localhost` works in browsers.** Browsers send every `*.localhost` name to this PC by themselves. Command-line tools such as `curl` may not; use `localhost` with a `Host` header there, or switch to `.test` addresses, which go through the hosts file.
 - **Port 80 and 443.** If another program already uses them, ServeForge shows which one and offers a free port. It never stops other programs.
-- **HTTPS trust is your choice.** The certificate authority is made on your PC, its private key is encrypted for your Windows user, and it is added to your user's trusted roots only after you confirm. Removing trust is one click.
+- **HTTPS trust is your choice.** The certificate authority is made on your PC, its private key is encrypted for your Windows user, and it is added to your user's trusted roots only after you confirm. Removing trust is one click. (`curl` on Windows checks certificate revocation; add `--ssl-no-revoke` for local sites.)
 - **Redis** for Windows is the 5.0 port, the last Windows build under the BSD licence. Newer Redis versions have a different licence and no official Windows build.
 - **phpMyAdmin and Adminer** only answer requests from this PC, even when LAN sharing is on.
 - **Nothing is sent anywhere.** No telemetry. The only network requests are the downloads you start and the catalog update check.

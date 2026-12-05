@@ -27,6 +27,7 @@ pub const USAGE: &str = "ServeForge: a local web development stack for Windows
   ServeForge.exe use <id> <version>      make a version the active one (php = default PHP)
   ServeForge.exe set-port <http|https|mysql|postgres|redis|smtp|mail-web|php-base|internal> <n>
   ServeForge.exe paths                   where everything lives
+  ServeForge.exe site <name> [php <ver>|default] [server apache|nginx|default] [https on|off]
   ServeForge.exe db <mariadb|mysql|postgres> list | create <db> | drop <db> | users
         | adduser <name> <password> [db] | password <new> | query [db] <sql>
         | import <db> <file.sql[.gz]> | export <db> <file.sql[.gz]> | backup
@@ -58,6 +59,8 @@ pub enum Command {
     SetPort { name: String, port: u16 },
     Paths,
     Db(Vec<String>),
+    /// `site <name> [php <ver>|default] [server apache|nginx|default] [https on|off]`
+    Site(Vec<String>),
     Selftest,
     /// Used by the uninstaller: removes the "start when I sign in" entry if it is ours.
     RemoveLoginEntry,
@@ -93,6 +96,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "reload" => Command::Reload,
         "status" => Command::Status { json: rest.iter().any(|a| a == "--json") },
         "sites" => Command::Sites,
+        "site" => {
+            need(1)?;
+            Command::Site(rest)
+        }
         "config" => Command::Config,
         "components" => Command::Components,
         "paths" => Command::Paths,
@@ -359,6 +366,7 @@ fn run_inner(c: Command) -> Result<i32, String> {
             }
             Ok(if rep.errors.is_empty() { 0 } else { 1 })
         }
+        Command::Site(args) => site_command(&args),
         Command::Sites => {
             let e = env();
             let plan = Plan::build(&e.layout, &e.settings);
@@ -479,6 +487,61 @@ fn run_inner(c: Command) -> Result<i32, String> {
     }
 }
 
+fn site_command(args: &[String]) -> Result<i32, String> {
+    use crate::settings::WebServer;
+    use crate::sites::SiteStore;
+    let e = env();
+    let name = &args[0];
+    let store_path = e.layout.sites_file();
+    let mut store = SiteStore::load(&store_path);
+    let sites = store.discover(&e.layout.www);
+    let site = sites.iter().find(|s| &s.name == name).ok_or(format!("There is no site called {name}. Sites are the folders in {}.", e.layout.www.display()))?;
+    let mut opts = site.options.clone();
+    let mut i = 1;
+    while i < args.len() {
+        let value = args.get(i + 1).ok_or(format!("{} needs a value.", args[i]))?;
+        match args[i].as_str() {
+            "php" => opts.php = if value == "default" { String::new() } else { value.clone() },
+            "server" => {
+                opts.server = match value.as_str() {
+                    "apache" => Some(WebServer::Apache),
+                    "nginx" => Some(WebServer::Nginx),
+                    "default" => None,
+                    o => return Err(format!("Unknown web server {o}.")),
+                }
+            }
+            "https" => {
+                opts.https = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    o => return Err(format!("https takes on or off, not {o}.")),
+                };
+                if opts.https {
+                    let ssl = e.layout.ssl();
+                    crate::certs::ensure_ca(&ssl)?;
+                    crate::certs::issue_site(&ssl, name)?;
+                }
+            }
+            o => return Err(format!("Unknown site option {o}.\n\n{USAGE}")),
+        }
+        i += 2;
+    }
+    store.sites.insert(name.clone(), opts);
+    store.save(&store_path)?;
+    let plan = Plan::build(&e.layout, &e.settings);
+    let secrets = crate::stack::Secrets::load(&e.layout, &e.settings);
+    let rep = crate::stack::write_configs(&plan, &secrets);
+    for err in &rep.errors {
+        eprintln!("{err}");
+    }
+    if let Some(s) = plan.sites.iter().find(|s| &s.site.name == name) {
+        let php = s.php.as_ref().and_then(|n| plan.pool(n)).map(|p| p.version.clone()).unwrap_or_else(|| "-".into());
+        println!("{}: {} with PHP {php}{}", s.domain, s.server.label(), if s.https { ", HTTPS" } else { "" });
+    }
+    println!("Saved. Run \"ServeForge.exe restart web\" (new PHP versions or HTTPS) or \"reload\" to apply.");
+    Ok(0)
+}
+
 fn db_command(args: &[String]) -> Result<i32, String> {
     use crate::db::{self, Conn, Engine};
     let e = env();
@@ -489,9 +552,7 @@ fn db_command(args: &[String]) -> Result<i32, String> {
         o => return Err(format!("Unknown database engine {o}.")),
     };
     let conn = Conn::new(&e.layout, &e.settings, engine).ok_or(format!("{} is not installed.", engine.label()))?;
-    let arg = |i: usize| args.get(i).cloned().ok_or(format!("Missing argument.
-
-{USAGE}"));
+    let arg = |i: usize| args.get(i).cloned().ok_or(format!("Missing argument.\n\n{USAGE}"));
     match args[1].as_str() {
         "list" => {
             for (name, size) in conn.databases()? {
@@ -530,9 +591,9 @@ fn db_command(args: &[String]) -> Result<i32, String> {
         "query" => {
             let (database, sql) = if args.len() >= 4 { (Some(args[2].as_str()), args[3].clone()) } else { (None, arg(2)?) };
             let t = conn.query(database, &sql)?;
-            println!("{}", t.columns.join("	"));
+            println!("{}", t.columns.join("\t"));
             for r in t.rows {
-                println!("{}", r.into_iter().map(|c| c.unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("	"));
+                println!("{}", r.into_iter().map(|c| c.unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("\t"));
             }
         }
         "import" => {
@@ -549,9 +610,7 @@ fn db_command(args: &[String]) -> Result<i32, String> {
                 println!("{}", f.display());
             }
         }
-        o => return Err(format!("Unknown db command {o}.
-
-{USAGE}")),
+        o => return Err(format!("Unknown db command {o}.\n\n{USAGE}")),
     }
     Ok(0)
 }
