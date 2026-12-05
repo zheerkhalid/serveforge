@@ -207,6 +207,23 @@ mod tests {
     }
 
     #[test]
+    fn error_answers_arrive_without_a_reset() {
+        // A request the viewer refuses before reading it all (headers too
+        // large) must still get its answer, not a connection reset.
+        let tmp = store::tests::TempDir::new("mail-431");
+        let h = spawn_servers(&tmp.0, 0, 0, 3).expect("servers start");
+        for _ in 0..20 {
+            let mut s = TcpStream::connect(("127.0.0.1", h.web_port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let big = "x".repeat(64 * 1024);
+            let _ = write!(s, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Big: {big}\r\n\r\n", h.web_port);
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).expect("the answer, not a reset");
+            assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 431"));
+        }
+    }
+
+    #[test]
     fn end_to_end() {
         let tmp = store::tests::TempDir::new("mail-e2e");
         let h = spawn_servers(&tmp.0, 0, 0, 3).expect("servers start");

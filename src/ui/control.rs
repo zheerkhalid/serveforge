@@ -61,6 +61,8 @@ pub struct Controller {
     want: HashSet<String>,
     restarts: HashMap<String, Vec<Instant>>,
     shared_services: Arc<Mutex<(Layout, Vec<Service>)>>,
+    /// The current plan, for stopping databases when Windows ends the session.
+    shared_plan: Arc<Mutex<Plan>>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     last_plan: Instant,
@@ -78,6 +80,7 @@ impl Controller {
         let status = if demo { super::demo::statuses(&services) } else { HashMap::new() };
         let (tx, rx) = channel();
         let shared_services = Arc::new(Mutex::new((layout, services.clone())));
+        let shared_plan = Arc::new(Mutex::new(plan.clone()));
         let c = Controller {
             demo,
             app_dir,
@@ -92,6 +95,7 @@ impl Controller {
             want: HashSet::new(),
             restarts: HashMap::new(),
             shared_services,
+            shared_plan,
             tx,
             rx,
             last_plan: Instant::now(),
@@ -165,6 +169,23 @@ impl Controller {
             .ok();
     }
 
+    /// What runs when Windows ends the session: stop the databases ServeForge
+    /// started, cleanly, before Windows ends them. Nothing in the demo.
+    pub fn session_end_handler(&self) -> Option<Box<dyn Fn() + Send>> {
+        if self.demo {
+            return None;
+        }
+        let plan = self.shared_plan.clone();
+        let exe = self.own_exe.clone();
+        Some(Box::new(move || {
+            let plan = match plan.lock() {
+                Ok(g) => g.clone(),
+                Err(_) => return,
+            };
+            services::stop_databases_for_session_end(&plan, &exe);
+        }))
+    }
+
     /// Rebuilds the plan (sites, versions, ports) after settings or files changed.
     pub fn refresh_plan(&mut self, settings: &Settings) {
         let layout = Layout::from_settings(settings, &self.app_dir);
@@ -173,6 +194,9 @@ impl Controller {
             self.services = services::services(&self.plan, &self.own_exe);
             if let Ok(mut g) = self.shared_services.lock() {
                 *g = (layout, self.services.clone());
+            }
+            if let Ok(mut g) = self.shared_plan.lock() {
+                *g = self.plan.clone();
             }
         }
         self.last_plan = Instant::now();
@@ -246,7 +270,7 @@ impl Controller {
         if !self.installs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        if !self.demo && settings.restart_crashed {
+        if !self.demo && settings.restart_crashed && !services::session_ending() {
             self.restart_crashed();
         }
         if !self.demo {

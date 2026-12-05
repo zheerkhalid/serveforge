@@ -249,10 +249,30 @@ fn connection(stream: TcpStream, server: &Server) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut w = stream.try_clone()?;
     let mut r = BufReader::new(stream);
-    let req = match read_request(&mut r)? {
+    let result = respond(&mut r, &mut w, server);
+    // Lingering close: a socket closed with unread request bytes is reset by
+    // Windows, and the reset can destroy the response before the browser
+    // reads it (seen with error answers such as 413 and 431). Finish sending,
+    // then drain what the client still sends, briefly.
+    let _ = w.flush();
+    let _ = w.shutdown(std::net::Shutdown::Write);
+    let _ = r.get_ref().set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    while drained < 2 << 20 {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+    result
+}
+
+fn respond(r: &mut BufReader<TcpStream>, w: &mut TcpStream, server: &Server) -> io::Result<()> {
+    let req = match read_request(r)? {
         Ok(req) => req,
         Err(status) => {
-            return write_response(&mut w, &Response::error(status, reason(status)), false);
+            return write_response(w, &Response::error(status, reason(status)), false);
         }
     };
     // Discard a small body (DELETE / POST carry none that we need).
@@ -261,11 +281,11 @@ fn connection(stream: TcpStream, server: &Server) -> io::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if len > 1 << 20 {
-        return write_response(&mut w, &Response::error(413, "Too large"), false);
+        return write_response(w, &Response::error(413, "Too large"), false);
     }
     io::copy(&mut r.by_ref().take(len), &mut io::sink())?;
     let resp = handle(&req, &server.store, server.port);
-    write_response(&mut w, &resp, req.method == "HEAD")
+    write_response(w, &resp, req.method == "HEAD")
 }
 
 /// Whether the `Host` header names this server (and not a domain that merely

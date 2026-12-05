@@ -124,7 +124,10 @@ pub fn command_env_with(layout: &Layout, settings: &Settings, php: Option<(&str,
     let mut env = vec![("PATH".to_string(), join_path(&dirs, old_path))];
     let php_version = php.map(|(v, _)| v.to_string()).or_else(|| crate::stack::active(layout, settings, "php").map(|a| a.0));
     if let Some(v) = php_version {
-        let mut dir = php_ini_dir(layout, &v).to_string_lossy().to_string();
+        let ini_dir = php_ini_dir(layout, &v);
+        // PHP reads PHPRC through the ANSI code page: an ASCII form if needed.
+        let ini_dir = crate::stack::php_ascii_dir(&ini_dir, &format!("php-{v}-ini")).unwrap_or(ini_dir);
+        let mut dir = ini_dir.to_string_lossy().to_string();
         if !dir.ends_with('\\') {
             dir.push('\\');
         }
@@ -175,6 +178,11 @@ pub fn ensure_shims(layout: &Layout, settings: &Settings) -> Result<(), String> 
 /// inherit it (Windows Terminal may reuse a window that was started earlier).
 pub fn env_script(env: &[(String, String)], banner: &str) -> String {
     let mut s = String::from("@echo off\r\nrem Written by ServeForge each time a terminal is opened.\r\n");
+    // This file is UTF-8, but cmd reads a batch file in the console's code
+    // page: with a stack folder named in Kurdish or Arabic, PATH would point
+    // nowhere (and another PHP on PATH would answer). Read it as UTF-8, then
+    // give the console its own code page back at the end.
+    s += "for /f \"tokens=2 delims=:\" %%a in ('chcp') do set /a \"_sfcp=%%a\" >nul\r\nchcp 65001 >nul\r\n";
     for (k, v) in env {
         // Inside a batch file a literal percent sign is written twice.
         s += &format!("set \"{k}={}\"\r\n", v.replace('%', "%%"));
@@ -186,6 +194,7 @@ pub fn env_script(env: &[(String, String)], banner: &str) -> String {
             s += &format!("echo {}\r\n", escape_echo(line));
         }
     }
+    s += "if defined _sfcp chcp %_sfcp% >nul\r\nset \"_sfcp=\"\r\n";
     s
 }
 
@@ -413,7 +422,32 @@ mod tests {
         assert!(s.contains("set \"PATH=C:\\a;%%SystemRoot%%\""));
         assert!(s.contains("echo PHP 8.4 ^& Node"));
         assert!(s.contains("echo.\r\n"));
+        // Read as UTF-8 (non-ASCII stack folders), then the old code page back.
+        assert!(s.contains("chcp 65001 >nul\r\n"));
+        assert!(s.find("chcp 65001").unwrap() < s.find("set \"PATH=").unwrap());
+        assert!(s.trim_end().ends_with("set \"_sfcp=\""));
         assert_eq!(join_path(&[PathBuf::from("C:\\x\\")], "c:\\X;;D:\\y"), "C:\\x\\;D:\\y");
+    }
+
+    #[test]
+    fn env_script_reaches_kurdish_folders_in_an_oem_console() {
+        use std::os::windows::process::CommandExt;
+        let base = std::env::temp_dir().join(format!("sf-env-پڕۆژە {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("sfmarker.cmd"), "@echo marker-found\r\n").unwrap();
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let env = vec![("PATH".to_string(), format!("{};{sysroot}\\System32", bin.display()))];
+        let script = base.join("env.cmd");
+        std::fs::write(&script, env_script(&env, "ready")).unwrap();
+        // A new console uses the OEM code page (437 here), not UTF-8.
+        let line = format!("/d /c \"chcp 437 >nul & call \"{}\" & sfmarker & chcp\"", script.display());
+        let out = std::process::Command::new("cmd.exe").raw_arg(&line).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(text.contains("marker-found"), "{text}");
+        assert!(text.contains("437"), "the code page is given back: {text}");
     }
 
     /// Runs the stack's commands through the terminal script of a real test

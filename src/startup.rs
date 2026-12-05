@@ -89,9 +89,17 @@ pub const SVC_APACHE: &str = "ServeForgeApache";
 pub const SVC_MARIADB: &str = "ServeForgeMariaDB";
 pub const SVC_POSTGRES: &str = "ServeForgePostgreSQL";
 
-/// One line of the elevated script.
+/// A quoted path for the elevated script. `"` cannot occur in Windows paths;
+/// `%` must be doubled or cmd would expand it as a variable.
 fn q(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', ""))
+    format!("\"{}\"", s.replace('"', "").replace('%', "%%"))
+}
+
+/// The first lines of every elevated script: no echo, and UTF-8 so that paths
+/// with Kurdish, Arabic or other non-ASCII letters reach the programs intact
+/// (cmd reads a script in the console code page otherwise).
+fn script_header() -> Vec<String> {
+    vec!["@echo off".to_string(), "chcp 65001 >nul".into()]
 }
 
 /// The commands that register the chosen services with Windows. Apache,
@@ -102,7 +110,8 @@ pub fn install_script(
     mariadb: Option<(&Path, &Path)>,
     postgres: Option<(&Path, &Path, u16)>,
 ) -> Vec<String> {
-    let mut v = vec!["@echo off".to_string(), "setlocal".into()];
+    let mut v = script_header();
+    v.push("setlocal".into());
     if let Some((httpd, conf)) = apache {
         v.push(format!("{} -k install -n {SVC_APACHE} -f {}", q(&httpd.to_string_lossy()), q(&conf.to_string_lossy())));
         v.push(format!("sc.exe config {SVC_APACHE} start= auto"));
@@ -122,8 +131,8 @@ pub fn install_script(
 }
 
 pub fn uninstall_script() -> Vec<String> {
-    vec![
-        "@echo off".to_string(),
+    let mut v = script_header();
+    v.extend([
         format!("sc.exe stop {SVC_APACHE} >nul 2>&1"),
         format!("sc.exe delete {SVC_APACHE} >nul 2>&1"),
         format!("sc.exe stop {SVC_MARIADB} >nul 2>&1"),
@@ -131,7 +140,8 @@ pub fn uninstall_script() -> Vec<String> {
         format!("sc.exe stop {SVC_POSTGRES} >nul 2>&1"),
         format!("sc.exe delete {SVC_POSTGRES} >nul 2>&1"),
         "exit /b 0".into(),
-    ]
+    ]);
+    v
 }
 
 /// Writes a script and runs it with administrator rights (UAC prompt).
@@ -139,7 +149,9 @@ pub fn run_script_elevated(tmp: &Path, lines: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let f = tmp.join(format!("serveforge-admin-{}.cmd", crate::sys::random_token(6)));
     std::fs::write(&f, lines.join("\r\n")).map_err(|e| e.to_string())?;
-    let r = crate::sys::run_elevated_and_wait("cmd.exe", &format!("/c \"{}\"", f.display()), 120_000);
+    // `/c ""path""`: cmd removes the outer pair of quotes, so a path with
+    // spaces or characters such as & and ( stays one quoted argument.
+    let r = crate::sys::run_elevated_and_wait("cmd.exe", &format!("/d /c \"\"{}\"\"", f.display()), 120_000);
     let _ = std::fs::remove_file(&f);
     match r? {
         0 => Ok(()),
@@ -191,5 +203,19 @@ mod tests {
         assert!(u.contains("sc.exe delete ServeForgeApache"));
         // Only our own service names are ever deleted.
         assert!(u.lines().filter(|l| l.contains("delete")).all(|l| l.contains("ServeForge")));
+        assert_eq!(s[1], "chcp 65001 >nul", "UTF-8 before any path");
+    }
+
+    #[test]
+    fn service_script_paths_with_unicode_spaces_and_percent() {
+        let s = install_script(
+            Some((Path::new("D:\\پڕۆژە 100%\\bin\\httpd.exe"), Path::new("D:\\پڕۆژە 100%\\etc\\httpd.conf"))),
+            None,
+            None,
+        );
+        let text = s.join("\r\n");
+        assert!(text.contains("\"D:\\پڕۆژە 100%%\\bin\\httpd.exe\" -k install"), "{text}");
+        assert!(!text.contains("100%\\"), "a single % would be expanded by cmd");
+        assert_eq!(s[1], "chcp 65001 >nul");
     }
 }

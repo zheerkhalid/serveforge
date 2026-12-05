@@ -300,21 +300,33 @@ fn apache_php_handler(pool: Option<&str>, indent: &str) -> String {
     }
 }
 
+/// Who may use phpMyAdmin and Adminer (they sign in by themselves): requests
+/// from this PC only, and only with a `Host` of localhost, 127.0.0.1 or [::1].
+/// The host check stops DNS rebinding: a web page whose own name is made to
+/// point at 127.0.0.1 would otherwise reach the default site from the user's
+/// browser, which Apache counts as "local". `.htaccess` files cannot change it.
+const APACHE_TOOLS_ACCESS: &str = "        AllowOverride None\n        <RequireAll>\n            Require local\n            Require expr \"%{HTTP_HOST} =~ m#^(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?$#i\"\n        </RequireAll>\n";
+
+/// The same host check for nginx (`$host` is lower-case and has no port).
+const NGINX_TOOLS_HOST_CHECK: &str = "if ($host !~ \"^(localhost|127\\.0\\.0\\.1|\\[::1\\])$\") { return 403; }";
+
 fn apache_tools(plan: &Plan) -> String {
     let mut s = String::new();
     if let Some(pma) = &plan.phpmyadmin {
         s += &format!(
-            "    Alias /phpmyadmin \"{0}\"\n    <Directory \"{0}\">\n        Options FollowSymLinks\n        AllowOverride All\n        Require local\n{1}    </Directory>\n",
+            "    Alias /phpmyadmin \"{0}\"\n    <Directory \"{0}\">\n        Options FollowSymLinks\n{2}{1}    </Directory>\n",
             fwd(pma),
-            apache_php_handler(plan.default_php.as_deref(), "        ")
+            apache_php_handler(plan.default_php.as_deref(), "        "),
+            APACHE_TOOLS_ACCESS
         );
     }
     if plan.adminer.is_some() {
         let dir = plan.layout.etc().join("adminer");
         s += &format!(
-            "    Alias /adminer \"{0}\"\n    <Directory \"{0}\">\n        DirectoryIndex index.php\n        Require local\n{1}    </Directory>\n",
+            "    Alias /adminer \"{0}\"\n    <Directory \"{0}\">\n        DirectoryIndex index.php\n{2}{1}    </Directory>\n",
             fwd(&dir),
-            apache_php_handler(plan.default_php.as_deref(), "        ")
+            apache_php_handler(plan.default_php.as_deref(), "        "),
+            APACHE_TOOLS_ACCESS
         );
     }
     s
@@ -550,19 +562,21 @@ pub fn nginx_main(plan: &Plan, as_secondary: bool) -> Option<String> {
     }
     let mut tools = String::new();
     if !as_secondary {
+        let pool = plan.default_php.clone().unwrap_or_else(|| "php".into());
+        // The host check sits in the PHP location too: nginx does not run the
+        // outer location's `if` for requests a nested location handles.
+        let tool = |name: &str, dir: &Path| {
+            format!(
+                "        location ^~ /{name}/ {{\n            alias \"{dir}/\";\n            index index.php;\n            allow 127.0.0.1; allow ::1; deny all;\n            {host}\n            location ~ \\.php$ {{\n                {host}\n                if (!-f $request_filename) {{ return 404; }}\n                fastcgi_pass {pool};\n                include \"{params}\";\n                fastcgi_param SCRIPT_FILENAME $request_filename;\n            }}\n        }}\n        location = /{name} {{ return 301 /{name}/; }}\n",
+                dir = fwd(dir),
+                host = NGINX_TOOLS_HOST_CHECK,
+            )
+        };
         if let Some(pma) = &plan.phpmyadmin {
-            tools += &format!(
-                "        location ^~ /phpmyadmin/ {{\n            alias \"{}/\";\n            index index.php;\n            allow 127.0.0.1; allow ::1; deny all;\n            location ~ \\.php$ {{\n                if (!-f $request_filename) {{ return 404; }}\n                fastcgi_pass {};\n                include \"{params}\";\n                fastcgi_param SCRIPT_FILENAME $request_filename;\n            }}\n        }}\n        location = /phpmyadmin {{ return 301 /phpmyadmin/; }}\n",
-                fwd(pma),
-                plan.default_php.clone().unwrap_or_else(|| "php".into())
-            );
+            tools += &tool("phpmyadmin", pma);
         }
         if plan.adminer.is_some() {
-            tools += &format!(
-                "        location ^~ /adminer/ {{\n            alias \"{}/\";\n            index index.php;\n            allow 127.0.0.1; allow ::1; deny all;\n            location ~ \\.php$ {{\n                if (!-f $request_filename) {{ return 404; }}\n                fastcgi_pass {};\n                include \"{params}\";\n                fastcgi_param SCRIPT_FILENAME $request_filename;\n            }}\n        }}\n        location = /adminer {{ return 301 /adminer/; }}\n",
-                fwd(&plan.layout.etc().join("adminer")),
-                plan.default_php.clone().unwrap_or_else(|| "php".into())
-            );
+            tools += &tool("adminer", &plan.layout.etc().join("adminer"));
         }
         if plan.default_php.is_none() {
             tools.clear();
@@ -729,6 +743,41 @@ pub const COMMON_INI: &[(&str, &str, &str)] = &[
     ("short_open_tag", "Off", "Allow <? as well as <?php."),
 ];
 
+/// `extension_dir` for php.ini. PHP on Windows loads extensions through the
+/// ANSI code page, so a stack folder with Kurdish, Arabic or other non-ASCII
+/// letters makes every extension fail to load. Then an ASCII form is used
+/// (8.3 name, or a junction under %LOCALAPPDATA%\ServeForge\ascii), and as a
+/// last resort `ext` relative to the PHP folder, where the pools run.
+pub fn php_extension_dir(ext_dir: &Path, version: &str) -> String {
+    match php_ascii_dir(ext_dir, &format!("php-{version}-ext")) {
+        Some(p) => fwd(&p),
+        None => "ext".into(),
+    }
+}
+
+/// An ASCII form of a folder PHP must open (its extensions, the folder of
+/// its php.ini): PHP on Windows opens both through the ANSI code page. See
+/// [`crate::sys::ascii_dir`]; junctions go to %LOCALAPPDATA%\ServeForge\ascii.
+pub fn php_ascii_dir(dir: &Path, tag: &str) -> Option<PathBuf> {
+    use sha2::Digest;
+    let links = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("ServeForge")
+        .join("ascii");
+    let hash = sha2::Sha256::digest(dir.to_string_lossy().to_lowercase().as_bytes());
+    let tag: String = tag.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    crate::sys::ascii_dir(dir, &links, &format!("{tag}-{}", installer::hex(&hash[..4])))
+}
+
+/// The php.ini path to hand to PHP (`-c` / PHPRC), in ASCII when needed.
+pub fn php_ini_for_php(ini: &Path, version: &str) -> PathBuf {
+    match ini.parent().and_then(|d| php_ascii_dir(d, &format!("php-{version}-ini"))) {
+        Some(d) => d.join(ini.file_name().unwrap_or_default()),
+        None => ini.to_path_buf(),
+    }
+}
+
 pub fn php_ini(plan: &Plan, pool: &PhpPool, opts: &PhpOptions, base: &str) -> String {
     let layout = &plan.layout;
     let ext_dir = pool.dir.join("ext");
@@ -742,7 +791,7 @@ pub fn php_ini(plan: &Plan, pool: &PhpPool, opts: &PhpOptions, base: &str) -> St
     let mut set = |k: &str, v: String| {
         ini.push_str(&format!("{k} = {v}\n"));
     };
-    set("extension_dir", format!("\"{}\"", fwd(&ext_dir)));
+    set("extension_dir", format!("\"{}\"", php_extension_dir(&ext_dir, &pool.version)));
     set("error_log", format!("\"{}/php-{}-error.log\"", fwd(&layout.logs()), pool.version));
     set("log_errors", "On".into());
     set("session.save_path", format!("\"{}\"", fwd(&layout.tmp().join("sessions"))));
@@ -887,12 +936,15 @@ pub fn adminer_index(plan: &Plan, adminer_php: &Path, password: &str, pg_passwor
         php += &format!(
             "if (!isset($_GET['username']) && !isset($_POST['auth']) && !isset($_GET['file']) && !isset($_GET['script'])) {{
     $pg = isset($_GET['pg']);
+    // `?db=name` opens that database right after signing in (Adminer goes to
+    // the login's `db`); anything but a plain name is ignored.
+    $db = (isset($_GET['db']) && is_string($_GET['db']) && preg_match('~^[A-Za-z0-9_$-]{{1,63}}$~', $_GET['db'])) ? $_GET['db'] : '';
     $_POST['auth'] = array(
         'driver' => $pg ? 'pgsql' : 'server',
         'server' => $pg ? '127.0.0.1:{pg_port}' : '127.0.0.1:{port}',
         'username' => $pg ? 'postgres' : 'root',
         'password' => $pg ? '{pg_pass}' : '{pass}',
-        'db' => '',
+        'db' => $db,
     );
 }}
 ",
@@ -1286,9 +1338,58 @@ mod tests {
         let c = phpmyadmin_config(&plan, "abc", "secret");
         assert!(c.contains("'cookie'"));
         assert!(!c.contains("['password']"));
+        s.db_auto_login = true;
+        let plan_auto = Plan::build(&layout, &s);
+        let a = adminer_index(&plan_auto, Path::new("D:\\a\\adminer.php"), "pw", "pg'pw");
+        assert!(a.contains("'db' => $db,"), "{a}");
+        assert!(a.contains("preg_match('~^[A-Za-z0-9_$-]{1,63}$~', $_GET['db'])"), "{a}");
+        assert!(a.contains("'password' => $pg ? 'pg\\'pw' : 'pw'"), "{a}");
         let m = mysql_ini(&plan, "mariadb", Path::new("D:\\x"), Path::new("D:\\data"));
         assert!(m.contains("port=3306") && m.contains("bind-address=127.0.0.1"));
         assert!(redis_conf(&plan).contains("bind 127.0.0.1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn db_tools_answer_only_local_requests_for_local_host_names() {
+        // DNS rebinding: a page on evil.example resolving to 127.0.0.1 is a
+        // "local" client; the Host check keeps it away from the auto-login tools.
+        let (d, layout, mut s) = setup("rebind");
+        fake_install(&layout, "phpmyadmin", "5.2.2", &["index.php"]);
+        fake_install(&layout, "adminer", "5.0.0", &["adminer.php"]);
+        s.active.insert("phpmyadmin".into(), "5.2.2".into());
+        s.active.insert("adminer".into(), "5.0.0".into());
+        for lan in [false, true] {
+            s.lan_access = lan;
+            s.web_server = WebServer::Apache;
+            let plan = Plan::build(&layout, &s);
+            assert!(plan.phpmyadmin.is_some() && plan.adminer.is_some());
+            let a = apache_main(&plan, false).unwrap();
+            for tool in ["Alias /phpmyadmin", "Alias /adminer"] {
+                let block = &a[a.find(tool).unwrap()..];
+                let block = &block[..block.find("</Directory>").unwrap()];
+                assert!(block.contains("Require local"), "{block}");
+                assert!(block.contains("Require expr \"%{HTTP_HOST} =~ m#^(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?$#i\""), "{block}");
+                assert!(block.contains("AllowOverride None"));
+                assert!(!block.contains("Require all granted"));
+            }
+            // The secondary Apache (behind nginx) has no tools at all.
+            let sec = apache_main(&plan, true).unwrap();
+            assert!(!sec.contains("/phpmyadmin") && !sec.contains("/adminer"));
+
+            s.web_server = WebServer::Nginx;
+            let plan = Plan::build(&layout, &s);
+            let n = nginx_main(&plan, false).unwrap();
+            for tool in ["location ^~ /phpmyadmin/", "location ^~ /adminer/"] {
+                let block = &n[n.find(tool).unwrap()..];
+                let block = &block[..block.find("location = /").unwrap()];
+                assert!(block.contains("allow 127.0.0.1; allow ::1; deny all;"));
+                // Once for the folder, once inside the nested PHP location.
+                assert_eq!(block.matches(NGINX_TOOLS_HOST_CHECK).count(), 2, "{block}");
+            }
+            let sec = nginx_main(&plan, true).unwrap();
+            assert!(!sec.contains("/phpmyadmin") && !sec.contains("/adminer"));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

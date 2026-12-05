@@ -67,6 +67,21 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+type EndSession = Box<dyn Fn() + Send>;
+
+/// Runs when Windows ends the session (sign-out, restart, shut down); kept
+/// apart from STATE so it can run for seconds without blocking the icon.
+static END_SESSION: Mutex<Option<EndSession>> = Mutex::new(None);
+
+/// Sets what runs when Windows ends the session. The hidden tray window is a
+/// top-level window, so it gets WM_QUERYENDSESSION / WM_ENDSESSION even while
+/// the main window is hidden.
+pub fn on_end_session(f: EndSession) {
+    if let Ok(mut g) = END_SESSION.lock() {
+        *g = Some(f);
+    }
+}
+
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.lock().ok().and_then(|mut g| g.as_mut().map(f))
 }
@@ -326,6 +341,26 @@ unsafe extern "system" fn wnd_proc(
             with_state(|s| s.enabled = false);
             sync(window);
             let _ = DestroyWindow(window);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            // Ask Windows to wait (it shows this reason) while databases stop.
+            if END_SESSION.lock().map(|g| g.is_some()).unwrap_or(false) {
+                let _ = windows::Win32::System::Shutdown::ShutdownBlockReasonCreate(
+                    window,
+                    w!("ServeForge is stopping the databases cleanly"),
+                );
+            }
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                let f = END_SESSION.lock().ok().and_then(|mut g| g.take());
+                if let Some(f) = f {
+                    f();
+                }
+            }
+            let _ = windows::Win32::System::Shutdown::ShutdownBlockReasonDestroy(window);
             LRESULT(0)
         }
         WM_DESTROY => {

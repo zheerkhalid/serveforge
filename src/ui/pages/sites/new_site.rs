@@ -24,6 +24,8 @@ pub(super) struct NewSite {
     lines: Arc<Mutex<Vec<String>>>,
     outcome: Option<Result<Site, String>>,
     focus_name: bool,
+    /// Stops the running quick-create (Composer, WP-CLI, downloads).
+    cancel: scaffold::Cancel,
 }
 
 impl NewSite {
@@ -38,6 +40,7 @@ impl NewSite {
             lines: Arc::new(Mutex::new(Vec::new())),
             outcome: None,
             focus_name: true,
+            cancel: scaffold::Cancel::default(),
         }
     }
 
@@ -198,7 +201,8 @@ impl NewSite {
         let settings = sh.settings.clone();
         let name = self.name.trim().to_string();
         let kind = self.kind;
-        let opts = scaffold::Options { php: self.php.clone(), server: self.server, https: self.https };
+        self.cancel = scaffold::Cancel::default();
+        let opts = scaffold::Options { php: self.php.clone(), server: self.server, https: self.https, cancel: self.cancel.clone() };
         if let Ok(mut l) = self.lines.lock() {
             l.clear();
         }
@@ -237,6 +241,14 @@ impl NewSite {
         );
         ui.add_space(10.0);
         log_box(ui, &self.lines);
+        ui.add_space(14.0);
+        widgets::button_row(ui, |ui| {
+            if self.cancel.is_cancelled() {
+                ui.label(RichText::new("Stopping and removing what was made...").color(pal(ui).muted));
+            } else if widgets::ghost_button(ui, "Cancel").clicked() {
+                self.cancel.cancel();
+            }
+        });
     }
 
     fn outcome_ui(&mut self, ui: &mut Ui, sh: &mut Shared, ctl: &mut Controller) -> bool {

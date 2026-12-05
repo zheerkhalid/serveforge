@@ -37,6 +37,67 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
 }
 
 // --------------------------------------------------------------------------------------
+// Paths for programs that only understand the ANSI code page.
+// --------------------------------------------------------------------------------------
+
+/// The 8.3 short form of an existing path, if Windows keeps one.
+pub fn short_path(path: &Path) -> Option<PathBuf> {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let w = wide(&path.to_string_lossy());
+    // SAFETY: a NUL-terminated input and an output buffer of the stated size.
+    unsafe {
+        let n = GetShortPathNameW(PCWSTR(w.as_ptr()), None);
+        if n == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; n as usize + 1];
+        let m = GetShortPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf));
+        (m > 0 && (m as usize) < buf.len()).then(|| PathBuf::from(from_wide(&buf)))
+    }
+}
+
+/// A form of `dir` (an existing folder) made only of ASCII characters, for
+/// programs that open files with the ANSI code page: PHP loads its extensions
+/// that way, so `extension_dir` under a folder named in Kurdish or Arabic
+/// fails. Tries the folder itself, its 8.3 short name, then a directory
+/// junction named `name` inside `links` (an ASCII folder the caller owns).
+pub fn ascii_dir(dir: &Path, links: &Path, name: &str) -> Option<PathBuf> {
+    let ascii = |p: &Path| p.to_string_lossy().is_ascii();
+    if ascii(dir) {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(s) = short_path(dir).filter(|s| ascii(s)) {
+        return Some(s);
+    }
+    if !ascii(links) || !dir.is_dir() {
+        return None;
+    }
+    let link = links.join(name);
+    if std::fs::read_link(&link).map(|t| t == dir).unwrap_or(false) && link.is_dir() {
+        return Some(link);
+    }
+    // A stale junction (or leftover) of our own: remove the link only, never
+    // what it points to (remove_dir on a junction removes just the junction).
+    if link.exists() || std::fs::symlink_metadata(&link).is_ok() {
+        std::fs::remove_dir(&link).ok()?;
+    }
+    std::fs::create_dir_all(links).ok()?;
+    let ok = hidden_command("cmd.exe")
+        .arg("/d")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&link)
+        .arg(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    (ok && link.is_dir()).then_some(link)
+}
+
+// --------------------------------------------------------------------------------------
 // DPAPI: secrets are encrypted for the current Windows user.
 // --------------------------------------------------------------------------------------
 
@@ -657,6 +718,38 @@ mod tests {
         assert!(process_alive(std::process::id()));
         assert!(process_path(std::process::id()).is_some());
         assert!(process_usage(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn ascii_dir_for_kurdish_folder_names() {
+        let base = std::env::temp_dir().join(format!("sf-ascii-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("پڕۆژەی تاقی").join("ext");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("php_mysqli.dll"), "x").unwrap();
+        let links = base.join("links");
+        // ASCII stays as it is.
+        let plain = base.join("links");
+        assert_eq!(ascii_dir(&plain, &links, "x").as_deref(), Some(plain.as_path()));
+        // Kurdish: an ASCII path that reaches the same files (8.3 name or junction).
+        let a = ascii_dir(&real, &links, "php-8.4-test").expect("an ASCII path");
+        assert!(a.to_string_lossy().is_ascii(), "{}", a.display());
+        assert_eq!(std::fs::read(a.join("php_mysqli.dll")).unwrap(), b"x");
+        // Asked again: the same answer, the target untouched.
+        assert_eq!(ascii_dir(&real, &links, "php-8.4-test"), Some(a.clone()));
+        // A junction can be forced (whatever the volume's 8.3 setting) and
+        // removing it leaves the real folder alone.
+        let link = links.join("forced");
+        std::fs::create_dir_all(&links).unwrap();
+        assert!(hidden_command("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap().success());
+        std::fs::remove_dir(&link).unwrap();
+        assert!(real.join("php_mysqli.dll").exists());
+        if let Ok(t) = std::fs::read_link(links.join("php-8.4-test")) {
+            assert_eq!(t, real);
+            std::fs::remove_dir(links.join("php-8.4-test")).unwrap();
+        }
+        assert!(real.join("php_mysqli.dll").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

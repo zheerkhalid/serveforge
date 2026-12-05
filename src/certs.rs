@@ -7,8 +7,8 @@
 //! when the user asks, and Windows shows its own confirmation for it.
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, CidrSubnet, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
+    KeyPair, KeyUsagePurpose, NameConstraints, SanType,
 };
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,24 @@ fn ca_meta_path(ssl: &Path) -> PathBuf {
 struct CaMeta {
     created_year: i32,
     serial: u64,
+    /// The CA may only vouch for local names (`localhost`, `*.localhost`,
+    /// `*.test`, 127.0.0.0/8, ::1). CAs made by ServeForge 1.0.0 lack it.
+    #[serde(default)]
+    constrained: bool,
+}
+
+/// What a ServeForge CA may sign: even a stolen CA key cannot make a
+/// certificate for a real web site that browsers would accept.
+fn local_only() -> NameConstraints {
+    NameConstraints {
+        permitted_subtrees: vec![
+            GeneralSubtree::DnsName("localhost".into()),
+            GeneralSubtree::DnsName("test".into()),
+            GeneralSubtree::IpAddress(CidrSubnet::V4([127, 0, 0, 0], [255, 0, 0, 0])),
+            GeneralSubtree::IpAddress(CidrSubnet::V6(std::net::Ipv6Addr::LOCALHOST.octets(), [0xff; 16])),
+        ],
+        excluded_subtrees: Vec::new(),
+    }
 }
 
 fn ca_params(meta: &CaMeta) -> Result<CertificateParams, String> {
@@ -39,6 +57,9 @@ fn ca_params(meta: &CaMeta) -> Result<CertificateParams, String> {
     p.not_before = rcgen::date_time_ymd(meta.created_year, 1, 1);
     p.not_after = rcgen::date_time_ymd(meta.created_year + 10, 1, 1);
     p.serial_number = Some(rcgen::SerialNumber::from(meta.serial.to_be_bytes().to_vec()));
+    if meta.constrained {
+        p.name_constraints = Some(local_only());
+    }
     Ok(p)
 }
 
@@ -63,6 +84,7 @@ pub fn ensure_ca(ssl: &Path) -> Result<bool, String> {
     let meta = CaMeta {
         created_year: current_year() - 1,
         serial: u64::from_be_bytes(serial) >> 1,
+        constrained: true,
     };
     let cert = ca_params(&meta)?.self_signed(&key).map_err(|e| e.to_string())?;
     let sealed = crate::sys::protect(key.serialize_pem().as_bytes())?;
@@ -192,11 +214,36 @@ mod tests {
         let pem = std::fs::read_to_string(&crt).unwrap();
         assert_eq!(pem.matches("BEGIN CERTIFICATE").count(), 2);
         assert!(std::fs::read_to_string(key).unwrap().contains("PRIVATE KEY"));
+        // The CA carries name constraints (OID 2.5.29.30) limiting it to local names.
+        let der = ca_der(&d);
+        assert!(der.windows(5).any(|w| w == [0x06, 0x03, 0x55, 0x1d, 0x1e]), "name constraints present");
+        assert!(der.windows(9).any(|w| w == b"localhost"));
         let fp = ca_fingerprint(&d).unwrap();
         assert_eq!(fp.len(), 32 * 3 - 1);
         let (exe, args) = trust_command(&d);
         assert_eq!(exe, "certutil.exe");
         assert_eq!(&args[..3], &["-user", "-addstore", "Root"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn ca_der(d: &Path) -> Vec<u8> {
+        use base64::Engine;
+        let pem = std::fs::read_to_string(ca_cert_path(d)).unwrap();
+        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
+    }
+
+    #[test]
+    fn older_ca_without_constraints_still_signs_sites() {
+        // A CA made by 1.0.0 (no "constrained" in ca.json) keeps working and
+        // keeps its parameters, so already trusted certificates stay valid.
+        let d = std::env::temp_dir().join(format!("sf-certs3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        ensure_ca(&d).unwrap();
+        let meta = std::fs::read_to_string(d.join("ca.json")).unwrap().replace(",\"constrained\":true", "");
+        assert!(!meta.contains("constrained"));
+        std::fs::write(d.join("ca.json"), meta).unwrap();
+        issue_site(&d, "shop").unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

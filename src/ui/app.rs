@@ -103,6 +103,9 @@ pub struct App {
     minimize_pending: bool,
     exit_dialog: bool,
     exit_confirmed: bool,
+    /// The welcome dialog's recommended set is installing: when it is done,
+    /// start the web server, PHP and MariaDB and show the Sites page.
+    first_run_start: bool,
 }
 
 /// Starts the window.
@@ -211,15 +214,26 @@ impl App {
             minimize_pending: options.autostart,
             exit_dialog: false,
             exit_confirmed: false,
+            first_run_start: false,
         };
         if view_is_welcome(options.view.as_deref()) {
             app.welcome_open = true;
         }
         if let Some(view) = options.view.as_deref() {
-            if view == "about" || view == "welcome" {
+            if view == "about" {
                 app.about_open = true;
+            } else if view == "welcome" {
+                // The welcome dialog alone (opened above), not the About box over it.
             } else if let Some(tab) = Tab::from_name(view) {
                 app.tab = tab;
+                // "sites-new", "db-users"...: a dialog, only in the demo.
+                if let (true, Some((_, sub))) = (app.sh.demo, view.split_once('-')) {
+                    match tab {
+                        Tab::Sites => app.sites.open_view(&app.sh, sub),
+                        Tab::Databases => app.databases.open_view(sub),
+                        _ => {}
+                    }
+                }
             }
         }
         app
@@ -480,6 +494,7 @@ impl App {
         if self.ctl.pump(&mut self.sh.settings, ctx) {
             self.sh.touch_settings();
         }
+        self.first_run_followup();
         for (text, error) in std::mem::take(&mut self.ctl.notes) {
             if text.starts_with("Scheduled backup finished") {
                 self.ctl.backup_finished();
@@ -520,6 +535,9 @@ impl App {
             if self.hwnd != 0 {
                 let wake = ctx.clone();
                 self.tray = Tray::start(self.hwnd, self.tray_tx.clone(), Box::new(move || wake.request_repaint()));
+                if let Some(f) = self.ctl.session_end_handler() {
+                    tray::on_end_session(f);
+                }
                 if let Some(t) = &self.tray {
                     t.set_enabled(self.sh.settings.tray_icon);
                 }
@@ -703,6 +721,7 @@ impl App {
                 }
             }
             self.tab = Tab::Components;
+            self.first_run_start = true;
             done = true;
         }
         if done || dismissed {
@@ -712,6 +731,25 @@ impl App {
                 self.sh.touch_settings();
             }
         }
+    }
+
+    /// After the first install: everything a beginner needs is started and
+    /// the next step (New site, which also makes a database) is named.
+    fn first_run_followup(&mut self) {
+        if !self.first_run_start || !self.ctl.installs.is_empty() {
+            return;
+        }
+        self.first_run_start = false;
+        let ids = self.ctl.group_ids(&["web".into(), "mariadb".into()]);
+        if ids.is_empty() {
+            return;
+        }
+        self.ctl.start(&ids);
+        self.tab = Tab::Sites;
+        self.sh.toast(
+            "Everything is installed. The web server, PHP and MariaDB are starting. Next: click \"New site\" for your first site; it gets its own database too.",
+            false,
+        );
     }
 
     fn save_settings_if_dirty(&mut self) {

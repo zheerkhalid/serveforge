@@ -462,12 +462,16 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
     check_ports(layout, svc)?;
     let fail = |m: String| StartError::Failed(m);
     let mut pids = Vec::new();
+    // Set when a newer MariaDB took over the data of an older one.
+    let mut upgraded = false;
     match &svc.kind {
         Kind::Php(pool) => {
             let ini = pool.ini(layout);
             if !ini.exists() {
                 return Err(fail(format!("{} has no php.ini yet ({}).", svc.label, ini.display())));
             }
+            // PHP opens its php.ini through the ANSI code page: an ASCII path.
+            let ini = stack::php_ini_for_php(&ini, &pool.version);
             for &port in &pool.ports {
                 let args = vec!["-b".into(), format!("127.0.0.1:{port}"), "-c".into(), ini.to_string_lossy().to_string()];
                 let env = vec![
@@ -511,7 +515,18 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
             let _ = reg.write(&ini, &stack::mysql_ini(&plan, engine, &svc.dir, &data));
             let _ = reg.save();
             if !data.join("mysql").exists() {
-                init_mysql(svc, &ini, &data, &ctx.secrets.db_password).map_err(fail)?;
+                match previous_data_dir(layout, &svc.kind, &svc.version) {
+                    // A newer version: start from a copy of the older version's
+                    // data (the original stays as it was, so switching back works).
+                    Some(old) => {
+                        copy_dir(&old, &data).map_err(|e| {
+                            let _ = std::fs::remove_dir_all(&data);
+                            fail(format!("Could not copy the databases of {} to {}: {e}", old.display(), data.display()))
+                        })?;
+                        upgraded = true;
+                    }
+                    None => init_mysql(svc, &ini, &data, &ctx.secrets.db_password).map_err(fail)?,
+                }
             }
             let args = vec![format!("--defaults-file={}", ini.display())];
             pids.push(spawn(layout, &svc.id, &svc.exe, &args, &svc.dir, &[]).map_err(fail)?);
@@ -561,6 +576,15 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
     let t0 = Instant::now();
     loop {
         if svc.ports.iter().all(|p| port_open(*p)) {
+            if upgraded && svc.kind == Kind::MariaDb {
+                // MariaDB needs its system tables brought up to date; MySQL 8
+                // does that by itself when it starts.
+                let bin = svc.dir.join("bin");
+                let tool = find_exe(&bin, &["mariadb-upgrade.exe", "mysql_upgrade.exe"]);
+                let port = svc.ports.first().copied().unwrap_or(3306);
+                let (args, _tmp) = mysql_client_args(&ctx.plan.settings, layout, port, &ctx.secrets.db_password);
+                let _ = run_tool(&tool, &args, &bin, &[], Duration::from_secs(600));
+            }
             return Ok(pids);
         }
         let alive = pids.iter().any(|p| sys::process_alive(*p));
@@ -733,14 +757,14 @@ fn stop_recorded(ctx: &Ctx, svc: &Service) -> Result<(), String> {
         Kind::Postgres => {
             let data = data_dir(layout, &svc.kind, &svc.version);
             let bin = svc.dir.join("bin");
-            run_tool(&bin.join("pg_ctl.exe"), &["stop".into(), "-D".into(), data.to_string_lossy().to_string(), "-m".into(), "fast".into(), "-w".into()], &bin, &[], Duration::from_secs(40))
+            run_tool(&bin.join("pg_ctl.exe"), &["stop".into(), "-D".into(), data.to_string_lossy().to_string(), "-m".into(), "fast".into(), "-w".into(), "-t".into(), "90".into()], &bin, &[], Duration::from_secs(100))
                 .map(|r| r.0)
                 .unwrap_or(false)
         }
         Kind::MariaDb | Kind::MySql => mysql_admin(ctx, svc, &["shutdown".into()]).is_ok(),
         _ => false,
     };
-    let wait = if polite { Duration::from_secs(20) } else { Duration::ZERO };
+    let wait = polite_wait(&svc.kind, polite);
     let t0 = Instant::now();
     while t0.elapsed() < wait && ours.iter().any(|p| sys::process_alive(*p)) {
         std::thread::sleep(Duration::from_millis(150));
@@ -758,6 +782,56 @@ fn stop_recorded(ctx: &Ctx, svc: &Service) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     clear_record(layout, &svc.id);
+    Ok(())
+}
+
+/// How long a service that accepted a polite stop may take before its
+/// processes are ended. Databases get long: ending them while they flush
+/// would leave tables to repair (MyISAM/Aria) or force crash recovery.
+fn polite_wait(kind: &Kind, polite: bool) -> Duration {
+    match (polite, kind) {
+        (false, _) => Duration::ZERO,
+        (true, Kind::MariaDb | Kind::MySql | Kind::Postgres) => Duration::from_secs(120),
+        (true, _) => Duration::from_secs(20),
+    }
+}
+
+/// The data folder of the newest older version of the same engine
+/// (`mariadb-10.11` for MariaDB 11.4), if it holds databases. MariaDB and
+/// MySQL read the data of older versions and upgrade it; a downgrade is
+/// never offered.
+pub fn previous_data_dir(layout: &Layout, kind: &Kind, version: &str) -> Option<PathBuf> {
+    let prefix = match kind {
+        Kind::MariaDb => "mariadb-",
+        Kind::MySql => "mysql-",
+        _ => return None,
+    };
+    let current = crate::catalog::major_minor(version);
+    std::fs::read_dir(layout.data())
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let v = name.strip_prefix(prefix)?.to_string();
+            let older = crate::catalog::cmp_versions(&v, &current) == std::cmp::Ordering::Less;
+            (older && e.path().join("mysql").is_dir()).then(|| (v, e.path()))
+        })
+        .max_by(|a, b| crate::catalog::cmp_versions(&a.0, &b.0))
+        .map(|(_, p)| p)
+}
+
+/// Copies a folder tree (the target must not exist yet).
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), &target)?;
+        }
+    }
     Ok(())
 }
 
@@ -899,6 +973,35 @@ pub fn start_many(ctx: &Ctx, list: &[&Service]) -> Vec<(String, Result<Vec<u32>,
     list.iter().map(|s| (s.id.clone(), start(ctx, s))).collect()
 }
 
+/// Set once Windows ends the session: nothing may be started (or restarted
+/// after a "crash") any more.
+pub static SESSION_ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn session_ending() -> bool {
+    SESSION_ENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Is this a database engine (data on disk that must be shut down cleanly)?
+pub fn is_database(kind: &Kind) -> bool {
+    matches!(kind, Kind::MariaDb | Kind::MySql | Kind::Postgres)
+}
+
+/// Windows is ending the session (sign-out, restart, shut down). Services
+/// keep running after ServeForge's window closes, and Windows would end the
+/// database servers abruptly with the session; stop the ones ServeForge
+/// started cleanly first. Returns the ids that were stopped.
+pub fn stop_databases_for_session_end(plan: &Plan, own_exe: &Path) -> Vec<String> {
+    SESSION_ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let secrets = stack::Secrets::load(&plan.layout, &plan.settings);
+    let ctx = Ctx { plan, secrets: &secrets, own_exe: own_exe.to_path_buf() };
+    let all = services(plan, own_exe);
+    let running: Vec<&Service> = all
+        .iter()
+        .filter(|s| is_database(&s.kind) && state(&plan.layout, &s.id).is_running())
+        .collect();
+    stop_many(&ctx, &running).into_iter().map(|(id, _)| id).collect()
+}
+
 /// Stops several services, web servers first and PHP last.
 pub fn stop_many(ctx: &Ctx, list: &[&Service]) -> Vec<(String, Result<(), String>)> {
     let mut v: Vec<&&Service> = list.iter().collect();
@@ -913,6 +1016,56 @@ pub fn stop_many(ctx: &Ctx, list: &[&Service]) -> Vec<(String, Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_end_touches_nothing_that_is_not_running() {
+        let d = std::env::temp_dir().join(format!("sf-svc-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let layout = Layout::new(&d, d.join("www"));
+        layout.ensure().unwrap();
+        // A record that points at a process that is not ours is never stopped.
+        let me = std::process::id();
+        save_record(&layout, "mariadb", &Record { pids: vec![me], exe: "C:\\other\\mariadbd.exe".into(), started: 1, ports: vec![] });
+        let plan = Plan::build(&layout, &Settings::default());
+        let stopped = stop_databases_for_session_end(&plan, Path::new("C:\\x\\ServeForge.exe"));
+        assert!(stopped.is_empty());
+        assert!(sys::process_alive(me));
+        assert!(is_database(&Kind::Postgres) && !is_database(&Kind::Redis));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn newer_mariadb_takes_over_the_newest_older_data() {
+        let d = std::env::temp_dir().join(format!("sf-svc-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let layout = Layout::new(&d, d.join("www"));
+        layout.ensure().unwrap();
+        for v in ["10.6", "10.11", "11.8"] {
+            std::fs::create_dir_all(layout.data().join(format!("mariadb-{v}")).join("mysql")).unwrap();
+        }
+        // An empty folder (never initialised) does not count.
+        std::fs::create_dir_all(layout.data().join("mariadb-11.2")).unwrap();
+        std::fs::write(layout.data().join("mariadb-10.11").join("mysql").join("user.frm"), "x").unwrap();
+        let p = previous_data_dir(&layout, &Kind::MariaDb, "11.4.5").unwrap();
+        assert_eq!(p, layout.data().join("mariadb-10.11"));
+        // Never a newer one (no downgrades), never another engine.
+        assert_eq!(previous_data_dir(&layout, &Kind::MariaDb, "10.6.20"), None);
+        assert_eq!(previous_data_dir(&layout, &Kind::MySql, "8.4.3"), None);
+        assert_eq!(previous_data_dir(&layout, &Kind::Postgres, "17.2"), None);
+        let to = layout.data().join("mariadb-11.4");
+        copy_dir(&p, &to).unwrap();
+        assert_eq!(std::fs::read(to.join("mysql").join("user.frm")).unwrap(), b"x");
+        assert!(p.join("mysql").join("user.frm").exists(), "the original stays");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn databases_get_time_to_shut_down() {
+        assert!(polite_wait(&Kind::MariaDb, true) >= Duration::from_secs(60));
+        assert!(polite_wait(&Kind::Postgres, true) >= Duration::from_secs(60));
+        assert_eq!(polite_wait(&Kind::MariaDb, false), Duration::ZERO);
+        assert_eq!(polite_wait(&Kind::Redis, true), Duration::from_secs(20));
+    }
 
     #[test]
     fn records_are_only_trusted_for_our_program() {

@@ -3,6 +3,38 @@
 All notable changes to ServeForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-06
+
+A review release: security hardening, safer shutdowns, non-ASCII folders, and fixes for several known limits.
+
+### Security
+
+- **phpMyAdmin and Adminer refuse DNS rebinding.** Both tools sign you in by themselves. Before, a web page whose own name was made to point at 127.0.0.1 could reach them through your browser, because the request came from this PC. Now they also require the address `localhost`, `127.0.0.1` or `[::1]`, with Apache and with nginx. `.htaccess` files can no longer loosen this.
+- **Catalog updates are pinned.** A downloaded catalog may add versions, but only from the official sources the built-in catalog already uses (for GitHub, the same repository). It can never change the address or the SHA-256 of a version the program ships with. A catalog file that breaks these rules is ignored. Component downloads only follow redirects to other HTTPS addresses.
+- **Name-constrained local CA.** A new ServeForge certificate authority can only sign for `localhost`, `*.localhost`, `*.test`, 127.0.0.0/8 and ::1, so even a stolen CA key cannot impersonate a real web site. A CA made by 1.0.0 keeps working: remove trust, delete the `ssl` folder, and trust again to get the constrained one.
+- **Hosts file:** if the end marker of ServeForge's block was deleted by hand, the elevated helper used to drop every line after the block. Now it removes only the lines ServeForge itself writes.
+- **Elevated service scripts** quote `%` and switch cmd to UTF-8, so paths with `%`, spaces or Kurdish and Arabic letters reach Apache, MariaDB and PostgreSQL intact.
+
+### Fixed
+
+- **PHP in folders with Kurdish, Arabic or other non-ASCII names.** PHP opens `php.ini` and its extensions through the ANSI code page, so under such a folder it ran without its `php.ini` and without any extension: no `mysqli`, and Adminer reported "No extension". ServeForge now hands PHP an ASCII path, using the 8.3 short name or a folder junction under `%LOCALAPPDATA%\ServeForge\ascii`.
+- **The terminal under a non-ASCII stack folder.** The terminal's start script is UTF-8, but cmd read it in the console's code page. `PATH` then pointed nowhere, and another PHP on the PC could answer instead of ServeForge's. The script now reads as UTF-8 and gives the console its own code page back.
+- **Sites in folders named in Kurdish or Arabic** were skipped. They now get an internationalised address (`xn--….localhost`), which browsers show in the folder's own letters.
+- **Clean database shutdown when Windows signs out, restarts or shuts down.** Services keep running after the window closes. Before, Windows would end MariaDB, MySQL and PostgreSQL abruptly with the session. While ServeForge is open, it now holds the sign-out and stops them cleanly first. Crash restarts are paused while this happens.
+- Databases get up to two minutes to stop cleanly before ServeForge ends them (was 20 seconds), and `pg_ctl stop` gets 90 seconds.
+- **A newer MariaDB or MySQL keeps your databases.** Switching to a newer version used to start with an empty data folder. Now the newest older version's data folder is copied and then upgraded with `mariadb-upgrade`. The original stays untouched, so switching back still works.
+- **Mail viewer:** error answers (for example a request whose headers are too large) were sometimes lost to a connection reset. The viewer now closes connections gracefully.
+- Resuming a component download whose partial file was already complete (HTTP 416) no longer fails every time.
+- `--view welcome` showed the About box on top of the welcome dialog.
+
+### Added
+
+- **Cancel during quick create.** Composer, WP-CLI and the WordPress download can be cancelled from the New site dialog. The whole process tree ServeForge started is ended and the half-made folder is removed.
+- **Adminer opens the selected database**, PostgreSQL included, instead of the server page.
+- **A blank PHP site gets its own database** when MariaDB or MySQL is running. It comes with a `db.php` holding the settings, and the start page shows whether the database connects.
+- **First run:** after "Install the recommended set" finishes, ServeForge starts the web server, PHP and MariaDB itself, then opens Sites and names the next step.
+- `--demo --view sites-new`, `db-new`, `db-users`, `db-password`, `db-import` and `db-delete` open those dialogs, for review and screenshots.
+
 ## [1.0.0] - 2026-12-05
 
 First release.

@@ -429,6 +429,13 @@ impl SitesPage {
         }
     }
 
+    /// Opens a dialog by name, for `--demo --view sites-new` (screenshots and review).
+    pub fn open_view(&mut self, sh: &Shared, sub: &str) {
+        if sub == "new" {
+            self.new = Some(new_site::NewSite::new(sh));
+        }
+    }
+
     fn open_new(&mut self, sh: &Shared, _ctl: &Controller) {
         if self.new.is_none() {
             self.new = Some(new_site::NewSite::new(sh));

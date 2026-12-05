@@ -416,6 +416,7 @@ fn run_inner(c: Command) -> Result<i32, String> {
                 php,
                 server: server.filter(|s| *s != e.settings.web_server),
                 https: https.unwrap_or(e.settings.https_default),
+                cancel: Default::default(),
             };
             let site = crate::scaffold::create(&e.layout, &e.settings, &name, kind, &opts, |line| println!("  {line}"))?;
             let plan = Plan::build(&e.layout, &e.settings);

@@ -121,6 +121,28 @@ pub fn component_label(id: &str) -> &'static str {
     }
 }
 
+/// A shared "stop now" switch for a running quick-create.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl PartialEq for Cancel {
+    fn eq(&self, other: &Cancel) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Cancel {}
+
+const CANCELLED: &str = "Cancelled. Nothing was left behind in the projects folder.";
+
 /// The choices made in the "New site" dialog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -129,6 +151,8 @@ pub struct Options {
     /// None = the default web server.
     pub server: Option<WebServer>,
     pub https: bool,
+    /// Set from the dialog's Cancel button; stops Composer / WP-CLI / downloads.
+    pub cancel: Cancel,
 }
 
 /// Required components of `kind` that are not installed.
@@ -174,8 +198,12 @@ struct Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            let _ = std::fs::remove_dir_all(&self.path);
+        // A cancelled tool may still hold files for a moment: try a few times.
+        for _ in 0..20 {
+            if !self.armed || !self.path.exists() || std::fs::remove_dir_all(&self.path).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 }
@@ -209,12 +237,24 @@ pub fn create(
     };
     let site_for_url = Site { name: name.to_string(), folder: folder.clone(), options: options.clone() };
     let url = site_for_url.url(settings.domain_mode, settings.ports.http, settings.ports.https);
-    let ctx = Ctx::new(layout, settings, &opts.php, &progress);
+    let mut ctx = Ctx::new(layout, settings, &opts.php, &progress);
+    ctx.cancel = opts.cancel.clone();
 
     match kind {
         Kind::Php => {
             progress("Writing index.php".into());
             write_new(&folder.join("index.php"), &fill_page(PHP_INDEX_BODY, name, &folder))?;
+            // A database of its own when MariaDB / MySQL runs, with the
+            // settings in db.php (index.php shows whether it connects).
+            let db = database_name(name);
+            if let Some(c) = ctx.database() {
+                if ctx.create_database(&db).is_some() {
+                    progress("Writing db.php (the database settings)".into());
+                    write_new(&folder.join("db.php"), &db_php(&db, c.port, &c.password))?;
+                }
+            } else {
+                progress(format!("No database server is running, so no database was made. Start MariaDB and create \"{db}\" on the Databases page."));
+            }
         }
         Kind::Static => {
             progress("Writing index.html".into());
@@ -247,6 +287,9 @@ pub fn create(
             wordpress_download(&ctx, &folder)?;
             wordpress_setup(&ctx, &folder, name)?;
         }
+    }
+    if opts.cancel.is_cancelled() {
+        return Err(CANCELLED.into());
     }
     if !folder.is_dir() {
         return Err("The site folder was not created.".into());
@@ -317,6 +360,7 @@ struct Ctx<'a> {
     php: Option<(String, PathBuf)>,
     env: Vec<(String, String)>,
     progress: &'a dyn Fn(String),
+    cancel: Cancel,
 }
 
 impl<'a> Ctx<'a> {
@@ -333,7 +377,7 @@ impl<'a> Ctx<'a> {
             &std::env::var("PATH").unwrap_or_default(),
         );
         env.push(("COMPOSER_NO_INTERACTION".into(), "1".into()));
-        Ctx { layout, settings, php, env, progress }
+        Ctx { layout, settings, php, env, progress, cancel: Cancel::default() }
     }
 
     fn say(&self, s: impl Into<String>) {
@@ -349,7 +393,7 @@ impl<'a> Ctx<'a> {
     /// Runs `php <args>` in `cwd`, streaming the output to the progress lines.
     fn php(&self, args: &[String], cwd: &Path, timeout: Duration) -> Result<String, String> {
         let exe = self.php_exe()?;
-        let (ok, out) = run_streaming(&exe, args, cwd, &self.env, timeout, &|l| (self.progress)(l))?;
+        let (ok, out) = run_streaming(&exe, args, cwd, &self.env, timeout, Some(&self.cancel), &|l| (self.progress)(l))?;
         if ok {
             Ok(out)
         } else {
@@ -443,6 +487,7 @@ pub fn run_streaming(
     cwd: &Path,
     env: &[(String, String)],
     timeout: Duration,
+    cancel: Option<&Cancel>,
     line: &dyn Fn(String),
 ) -> Result<(bool, String), String> {
     let mut c = crate::sys::hidden_command(exe);
@@ -495,8 +540,15 @@ pub fn run_streaming(
                 break;
             }
         } else if start.elapsed() > timeout {
+            crate::sys::terminate_tree(child.id());
             let _ = child.kill();
             return Err(format!("{} did not finish in time.", exe.file_name().unwrap_or_default().to_string_lossy()));
+        } else if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+            // Composer starts git, unzip and PHP children: end the whole tree we started.
+            crate::sys::terminate_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CANCELLED.into());
         }
     }
     while let Ok(l) = rx.try_recv() {
@@ -730,7 +782,7 @@ fn wordpress_download(ctx: &Ctx, folder: &Path) -> Result<(), String> {
             return Err("wordpress.org did not return a valid SHA-1 for the download.".into());
         }
         ctx.say(format!("Downloading {WP_ZIP}"));
-        http_download(WP_ZIP, &zip, &|l| ctx.say(l))?;
+        http_download(WP_ZIP, &zip, &ctx.cancel, &|l| ctx.say(l))?;
         ctx.say("Checking the SHA-1".to_string());
         let got = sha1_file(&zip).map_err(|e| e.to_string())?;
         if got == expected {
@@ -754,7 +806,8 @@ fn agent() -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60))
-        .user_agent(concat!("ServeForge/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("ServeForge/", env!("CARGO_PKG_VERSION")))
+        .https_only(true);
     if let Ok(tls) = native_tls::TlsConnector::new() {
         b = b.tls_connector(std::sync::Arc::new(tls));
     }
@@ -770,7 +823,7 @@ fn http_text(url: &str) -> Result<String, String> {
         .map_err(|e| format!("Could not read {url}: {e}"))
 }
 
-fn http_download(url: &str, dest: &Path, say: &dyn Fn(String)) -> Result<(), String> {
+fn http_download(url: &str, dest: &Path, cancel: &Cancel, say: &dyn Fn(String)) -> Result<(), String> {
     let resp = agent().get(url).call().map_err(|e| format!("Could not download {url}: {e}"))?;
     let total: u64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut r = resp.into_reader();
@@ -778,6 +831,11 @@ fn http_download(url: &str, dest: &Path, say: &dyn Fn(String)) -> Result<(), Str
     let mut buf = vec![0u8; 1 << 16];
     let (mut done, mut next) = (0u64, 0.25f64);
     loop {
+        if cancel.is_cancelled() {
+            drop(f);
+            let _ = std::fs::remove_file(dest);
+            return Err(CANCELLED.into());
+        }
         let n = r.read(&mut buf).map_err(|e| format!("The download stopped: {e}"))?;
         if n == 0 {
             break;
@@ -790,6 +848,23 @@ fn http_download(url: &str, dest: &Path, say: &dyn Fn(String)) -> Result<(), Str
         }
     }
     f.flush().map_err(|e| e.to_string())
+}
+
+/// `db.php` of a blank PHP site: its database settings, for `require`.
+pub fn db_php(db: &str, port: u16, password: &str) -> String {
+    format!(
+        "<?php
+// The database of this site, made by ServeForge. Use it like this:
+//   $db = require __DIR__ . '/db.php';
+//   $pdo = new PDO($db['dsn'], $db['user'], $db['password']);
+return [
+    'dsn' => 'mysql:host=127.0.0.1;port={port};dbname={db};charset=utf8mb4',
+    'user' => 'root',
+    'password' => '{}',
+];
+",
+        php_str(password)
+    )
 }
 
 /// A string safe inside single quotes in PHP.
@@ -1029,6 +1104,11 @@ $software = $_SERVER['SERVER_SOFTWARE'] ?? 'web server';
     <h1>@NAME@</h1>
     <p>Your site is ready. Edit <code>index.php</code> to start building.</p>
     <p><code>@FOLDER@</code></p>
+<?php if (is_file(__DIR__ . '/db.php')): $db = require __DIR__ . '/db.php';
+  try { new PDO($db['dsn'], $db['user'], $db['password']); $connected = true; } catch (Throwable $e) { $connected = false; }
+  preg_match('/dbname=([^;]+)/', $db['dsn'], $m); ?>
+    <p>Database <code><?= htmlspecialchars($m[1] ?? '') ?></code>: <?= $connected ? 'connected' : 'not reachable (is MariaDB running?)' ?>. Its settings are in <code>db.php</code>.</p>
+<?php endif; ?>
     <p class="meta">PHP <?= htmlspecialchars(PHP_VERSION) ?> on <?= htmlspecialchars($software) ?> &middot; served by ServeForge</p>
   </main>
 </body>
@@ -1257,12 +1337,58 @@ mod tests {
             &std::env::temp_dir(),
             &[],
             Duration::from_secs(20),
+            None,
             &|l| lines.borrow_mut().push(l),
         )
         .unwrap();
         assert!(!ok);
         assert!(out.contains("one") && out.contains("two"));
         assert_eq!(lines.borrow().len(), 2);
+    }
+
+    #[test]
+    fn cancel_ends_a_running_tool_and_its_children() {
+        // cmd starts ping (a child, like Composer starts git): both must end.
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            c2.cancel();
+        });
+        let t0 = Instant::now();
+        let r = run_streaming(
+            Path::new("cmd.exe"),
+            &["/c".into(), "echo started& ping -n 60 127.0.0.1 >nul".into()],
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(120),
+            Some(&cancel),
+            &|_| {},
+        );
+        t.join().unwrap();
+        assert_eq!(r.unwrap_err(), CANCELLED);
+        assert!(t0.elapsed() < Duration::from_secs(15), "cancel took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn blank_php_database_settings() {
+        let t = db_php("my_shop", 13306, "it's");
+        assert!(t.contains("'dsn' => 'mysql:host=127.0.0.1;port=13306;dbname=my_shop;charset=utf8mb4'"));
+        assert!(t.contains(r"'password' => 'it\'s'"), "{t}");
+        assert!(PHP_INDEX_BODY.contains("is_file(__DIR__ . '/db.php')"));
+    }
+
+    #[test]
+    fn cancelled_create_leaves_nothing() {
+        let (d, layout) = setup("cancel");
+        let s = Settings::default();
+        let opts = Options::default();
+        opts.cancel.cancel();
+        let r = create(&layout, &s, "hello", Kind::Static, &opts, |_| {});
+        assert!(r.is_err());
+        assert!(!layout.www.join("hello").exists());
+        assert!(SiteStore::load(&layout.sites_file()).sites.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Moves a small folder inside the test stack to the Recycle Bin. Run by

@@ -113,16 +113,60 @@ impl Catalog {
         Catalog::parse(BUILTIN).expect("built-in catalog")
     }
 
-    /// The built-in catalog, or the downloaded one in `app_dir` if it is newer.
+    /// The built-in catalog, or the downloaded one in `app_dir` if it is newer
+    /// and passes [`Catalog::check_update`].
     pub fn load(app_dir: &Path) -> Catalog {
         let builtin = Catalog::builtin();
         match std::fs::read_to_string(app_dir.join("catalog.json"))
             .ok()
             .and_then(|t| Catalog::parse(&t).ok())
         {
-            Some(c) if c.schema == builtin.schema && c.revision > builtin.revision => c,
+            Some(c) if c.schema == builtin.schema && c.revision > builtin.revision && c.check_update(&builtin).is_ok() => c,
             _ => builtin,
         }
+    }
+
+    /// Where the built-in catalog downloads from: `https://host/` for most
+    /// sources, `https://github.com/owner/repo/` for GitHub releases.
+    pub fn allowed_sources(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .components
+            .iter()
+            .flat_map(|c| c.versions.iter())
+            .filter_map(|ver| source_prefix(&ver.url))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// A downloaded catalog may add versions, but only from the sources the
+    /// built-in catalog already uses, and it may never change the address or
+    /// the SHA-256 of a version the program ships with. So a changed catalog
+    /// alone can never point an existing install at another binary, nor send
+    /// downloads to a new server.
+    pub fn check_update(&self, builtin: &Catalog) -> Result<(), String> {
+        let allowed = builtin.allowed_sources();
+        for c in &self.components {
+            for v in &c.versions {
+                let ok = source_prefix(&v.url).map(|p| allowed.contains(&p)).unwrap_or(false);
+                if !ok {
+                    return Err(format!(
+                        "{} {} would be downloaded from {}, which is not one of the official sources this version of ServeForge knows.",
+                        c.id, v.version, v.url
+                    ));
+                }
+                if let Some(b) = builtin.version(&c.id, &v.version) {
+                    if !b.url.eq_ignore_ascii_case(&v.url) || !b.sha256.eq_ignore_ascii_case(&v.sha256) {
+                        return Err(format!(
+                            "The catalog changes the download or the SHA-256 of {} {}; it was refused.",
+                            c.id, v.version
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks what can be checked without the network: ids, hashes, URLs.
@@ -185,6 +229,25 @@ impl Catalog {
     }
 }
 
+/// The source part of a download address: `https://host/`, or
+/// `https://github.com/owner/repo/` for GitHub. Lower-case; `None` for
+/// anything that is not a plain HTTPS address (user info, ports, odd hosts).
+pub fn source_prefix(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return None;
+    }
+    if host == "github.com" {
+        let mut parts = path.split('/');
+        let owner = parts.next().filter(|s| !s.is_empty())?;
+        let repo = parts.next().filter(|s| !s.is_empty())?;
+        return Some(format!("https://github.com/{}/{}/", owner.to_ascii_lowercase(), repo.to_ascii_lowercase()));
+    }
+    Some(format!("https://{host}/"))
+}
+
 /// Compares dotted version strings numerically ("8.10.0" > "8.9.2").
 pub fn cmp_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let parts = |s: &str| -> Vec<u64> {
@@ -239,5 +302,59 @@ mod tests {
           "license":"MIT","license_url":"https://x","versions":[{"version":"../1","url":"https://x",
           "sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}]}"#;
         assert!(Catalog::parse(traversal).is_err());
+    }
+
+    #[test]
+    fn source_prefixes() {
+        assert_eq!(source_prefix("https://windows.php.net/downloads/x.zip").as_deref(), Some("https://windows.php.net/"));
+        assert_eq!(
+            source_prefix("https://github.com/vrana/adminer/releases/download/v1/a.php").as_deref(),
+            Some("https://github.com/vrana/adminer/")
+        );
+        assert_eq!(source_prefix("https://github.com/evil"), None);
+        assert_eq!(source_prefix("https://user@windows.php.net/x"), None);
+        assert_eq!(source_prefix("https://windows.php.net:8443/x"), None);
+        assert_eq!(source_prefix("http://windows.php.net/x"), None);
+    }
+
+    #[test]
+    fn catalog_updates_cannot_redirect_or_rehash_shipped_versions() {
+        let builtin = Catalog::builtin();
+        // The built-in catalog passes its own check.
+        builtin.check_update(&builtin).unwrap();
+        // A new version from a known source is fine.
+        let mut c = builtin.clone();
+        let php = c.components.iter_mut().find(|c| c.id == "php").unwrap();
+        let mut v = php.versions[0].clone();
+        v.version = "99.0.0".into();
+        v.url = "https://windows.php.net/downloads/releases/php-99.0.0-Win32-vs17-x64.zip".into();
+        php.versions.push(v.clone());
+        c.check_update(&builtin).unwrap();
+        // A new version from an unknown host is refused.
+        let mut bad = c.clone();
+        bad.components.iter_mut().find(|c| c.id == "php").unwrap().versions.last_mut().unwrap().url =
+            "https://evil.example/php.zip".into();
+        assert!(bad.check_update(&builtin).is_err());
+        // Another GitHub repository is refused too.
+        let mut bad = c.clone();
+        bad.components.iter_mut().find(|c| c.id == "php").unwrap().versions.last_mut().unwrap().url =
+            "https://github.com/someone/else/releases/download/v1/php.zip".into();
+        assert!(bad.check_update(&builtin).is_err());
+        // Changing the hash of a shipped version is refused.
+        let mut bad = builtin.clone();
+        bad.components[0].versions[0].sha256 = "1".repeat(64);
+        assert!(bad.check_update(&builtin).is_err());
+        // And such a file on disk is ignored by load().
+        let d = std::env::temp_dir().join(format!("sf-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        bad.revision = "9999-01-01".into();
+        std::fs::write(d.join("catalog.json"), serde_json::to_string(&bad).unwrap()).unwrap();
+        assert_eq!(Catalog::load(&d).revision, builtin.revision);
+        let mut good = c.clone();
+        good.revision = "9999-01-01".into();
+        std::fs::write(d.join("catalog.json"), serde_json::to_string(&good).unwrap()).unwrap();
+        assert_eq!(Catalog::load(&d).revision, "9999-01-01");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

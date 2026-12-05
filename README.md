@@ -168,7 +168,7 @@ Run Apache or nginx, several PHP versions side by side, MariaDB, MySQL, PostgreS
 | File | What it is |
 |---|---|
 | [`ServeForge-Setup.exe`](https://github.com/zheerkhalid/serveforge/releases/latest/download/ServeForge-Setup.exe) | Installer for the current user. No administrator rights needed |
-| [`ServeForge-1.0.0-portable-x64.zip`](https://github.com/zheerkhalid/serveforge/releases/latest) | Portable: unzip anywhere. Components, sites and databases stay in the `data` folder next to the EXE |
+| [`ServeForge-1.1.0-portable-x64.zip`](https://github.com/zheerkhalid/serveforge/releases/latest) | Portable: unzip anywhere. Components, sites and databases stay in the `data` folder next to the EXE |
 | [`ServeForge.exe`](https://github.com/zheerkhalid/serveforge/releases/latest/download/ServeForge.exe) | The program on its own; data goes to `%LOCALAPPDATA%\ServeForge` |
 
 Windows 10 or 11, 64-bit. The installer is small because nothing is bundled: on first start ServeForge offers a recommended set (Apache, PHP, MariaDB, phpMyAdmin, Adminer, Composer) and downloads it from the official sources.

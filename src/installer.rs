@@ -125,7 +125,9 @@ fn agent() -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(60))
-        .user_agent(concat!("ServeForge/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("ServeForge/", env!("CARGO_PKG_VERSION")))
+        // Redirects may only lead to other HTTPS addresses.
+        .https_only(true);
     if let Some(tls) = tls {
         b = b.tls_connector(tls);
     }
@@ -144,7 +146,15 @@ pub fn download(url: &str, dest: &Path, job: &Job) -> Result<(), String> {
     if have > 0 {
         req = req.set("Range", &format!("bytes={have}-"));
     }
-    let resp = req.call().map_err(|e| match e {
+    let resp = match req.call() {
+        // The part file already holds everything (or more): start again.
+        Err(ureq::Error::Status(416, _)) if have > 0 => {
+            let _ = std::fs::remove_file(&part);
+            agent.get(url).call()
+        }
+        r => r,
+    }
+    .map_err(|e| match e {
         ureq::Error::Status(code, _) => format!("The server answered {code} for {url}."),
         other => format!("Could not download {url}: {other}"),
     })?;
@@ -392,6 +402,7 @@ pub fn update_catalog(app_dir: &Path, url: &str, current: &Catalog) -> Result<Op
     if c.schema != current.schema || c.revision <= current.revision {
         return Ok(None);
     }
+    c.check_update(&Catalog::builtin())?;
     std::fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
     std::fs::write(app_dir.join("catalog.json"), text).map_err(|e| e.to_string())?;
     Ok(Some(c))

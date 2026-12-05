@@ -99,7 +99,90 @@ pub fn host_label(folder_name: &str) -> Option<String> {
         }
     }
     let s = s.trim_matches('-').to_string();
-    (!s.is_empty() && s.len() <= 63).then_some(s)
+    if !s.is_empty() && s.len() <= 63 {
+        return Some(s);
+    }
+    // A name in Kurdish, Arabic or another script has no ASCII letters at
+    // all: it becomes an internationalised label (`xn--...`), which browsers
+    // show in its own letters. Such folders were skipped before.
+    if s.is_empty() {
+        let mut u = String::new();
+        for c in folder_name.trim().chars().flat_map(char::to_lowercase) {
+            if c.is_alphanumeric() {
+                u.push(c);
+            } else if (c == '-' || c == '_' || c == ' ' || c == '.') && !u.is_empty() && !u.ends_with('-') {
+                u.push('-');
+            }
+        }
+        let u = u.trim_matches('-');
+        if !u.is_empty() && !u.is_ascii() {
+            let label = format!("xn--{}", punycode(u)?);
+            return (label.len() <= 63).then_some(label);
+        }
+    }
+    None
+}
+
+/// Punycode (RFC 3492) of a label, without the `xn--` prefix.
+fn punycode(input: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    let adapt = |mut delta: u32, points: u32, first: bool| -> u32 {
+        delta = if first { delta / 700 } else { delta / 2 };
+        delta += delta / points;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (BASE - TMIN + 1) * delta / (delta + 38)
+    };
+    let digit = |d: u32| -> char {
+        if d < 26 {
+            (b'a' + d as u8) as char
+        } else {
+            (b'0' + (d - 26) as u8) as char
+        }
+    };
+    let cps: Vec<u32> = input.chars().map(|c| c as u32).collect();
+    let mut out: String = input.chars().filter(|c| c.is_ascii()).collect();
+    let basic = out.len() as u32;
+    let mut h = basic;
+    if basic > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32);
+    while (h as usize) < cps.len() {
+        let m = *cps.iter().filter(|&&c| c >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(h + 1)?)?;
+        n = m;
+        for &c in &cps {
+            if c < n {
+                delta = delta.checked_add(1)?;
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, h + 1, h == basic);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(out)
 }
 
 /// Is this a name a user may type for a new site?
@@ -186,6 +269,16 @@ mod tests {
         assert_eq!(host_label("blog_v2"), Some("blog-v2".into()));
         assert_eq!(host_label("---"), None);
         assert_eq!(host_label("café"), Some("caf".into()));
+        // RFC 3492 sample strings.
+        assert_eq!(punycode("ليهمابتكلموشعربي؟").as_deref(), Some("egbpdaj6bu4bxfgehfvwxn"));
+        assert_eq!(punycode("bücher").as_deref(), Some("bcher-kva"));
+        // Kurdish and Arabic folder names get an internationalised label
+        // instead of being skipped.
+        let k = host_label("کتێب").unwrap();
+        assert!(k.starts_with("xn--") && k.is_ascii(), "{k}");
+        assert_eq!(host_label("کتێب خانە"), Some(format!("xn--{}", punycode("کتێب-خانە").unwrap())));
+        assert!(host_label("متجر").unwrap().starts_with("xn--"));
+        assert_eq!(host_label("؟؟"), None);
         assert!(valid_new_name("shop-2").is_ok());
         assert!(valid_new_name("Shop").is_err());
         assert!(valid_new_name("-x").is_err());

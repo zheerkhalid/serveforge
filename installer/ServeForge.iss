@@ -2,7 +2,7 @@
 ; Nothing large is bundled: web servers, PHP and databases are downloaded inside the app on request.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 ; Where cargo put the build (scripts\package.ps1 passes CARGO_TARGET_DIR when it is set).
 #ifndef TargetDir

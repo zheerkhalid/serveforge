@@ -724,6 +724,24 @@ impl DatabasesPage {
         }
     }
 
+    /// Opens a dialog by name, for `--demo --view db-new` (screenshots and review).
+    pub fn open_view(&mut self, sub: &str) {
+        self.dialog = match sub {
+            "new" => Some(Dialog::NewDb { name: String::new(), error: None }),
+            "delete" => Some(Dialog::DeleteDb { name: "shop".into(), typed: String::new() }),
+            "import" => Some(Dialog::Import {
+                file: String::new(),
+                to_new: true,
+                new_name: String::new(),
+                existing: String::new(),
+                error: None,
+            }),
+            "users" => Some(Dialog::Users(dialogs::UsersForm::default())),
+            "password" => Some(Dialog::Password { new: String::new(), again: String::new(), error: None }),
+            _ => None,
+        };
+    }
+
     fn open_users(&mut self, ctx: &egui::Context, sh: &Shared, engine: Engine) {
         self.dialog = Some(Dialog::Users(dialogs::UsersForm::default()));
         self.load_users(ctx, sh, engine);
@@ -1479,11 +1497,15 @@ pub fn web_tool_url(http: u16, engine: Engine, phpmyadmin: bool, db: Option<&str
             Some(d) => format!("{host}/phpmyadmin/index.php?route=/database/structure&db={d}"),
             None => format!("{host}/phpmyadmin/"),
         }
-    } else if engine == Engine::Postgres {
-        // Adminer signs in by itself and then shows the server's databases.
-        format!("{host}/adminer/?pg")
     } else {
-        format!("{host}/adminer/")
+        // Adminer signs in by itself; ServeForge's wrapper then opens `db`.
+        let pg = if engine == Engine::Postgres { "pg" } else { "" };
+        match (db, pg.is_empty()) {
+            (Some(d), true) => format!("{host}/adminer/?db={d}"),
+            (Some(d), false) => format!("{host}/adminer/?pg&db={d}"),
+            (None, true) => format!("{host}/adminer/"),
+            (None, false) => format!("{host}/adminer/?pg"),
+        }
     }
 }
 
@@ -1678,7 +1700,10 @@ mod tests {
             "http://localhost:8080/phpmyadmin/index.php?route=/database/structure&db=shop"
         );
         assert_eq!(web_tool_url(80, Engine::Postgres, false, None), "http://localhost/adminer/?pg");
-        assert_eq!(web_tool_url(80, Engine::MySql, false, Some("shop")), "http://localhost/adminer/");
+        // Adminer opens the selected database, PostgreSQL included.
+        assert_eq!(web_tool_url(80, Engine::MySql, false, Some("shop")), "http://localhost/adminer/?db=shop");
+        assert_eq!(web_tool_url(8080, Engine::Postgres, false, Some("shop")), "http://localhost:8080/adminer/?pg&db=shop");
+        assert_eq!(web_tool_url(80, Engine::Postgres, false, Some("x&y")), "http://localhost/adminer/?pg");
         assert_eq!(web_tool_url(80, Engine::MariaDb, true, Some("bad name")), "http://localhost/phpmyadmin/");
     }
 

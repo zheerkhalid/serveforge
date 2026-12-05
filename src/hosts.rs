@@ -50,7 +50,7 @@ pub fn managed_names(text: &str) -> Vec<String> {
             inside = true;
         } else if t == END {
             inside = false;
-        } else if inside && !t.starts_with('#') {
+        } else if inside && is_own_entry(t) {
             if let Some(name) = t.split_whitespace().nth(1) {
                 if !out.iter().any(|n: &String| n == name) {
                     out.push(name.to_string());
@@ -61,25 +61,40 @@ pub fn managed_names(text: &str) -> Vec<String> {
     out
 }
 
+/// Is this exactly a line `merge` writes (`127.0.0.1  name.test` / `::1        name.test`)?
+fn is_own_entry(line: &str) -> bool {
+    let t = line.trim_end_matches(['\r', '\n']);
+    let name = t.strip_prefix("127.0.0.1  ").or_else(|| t.strip_prefix("::1        "));
+    name.map(valid_name).unwrap_or(false)
+}
+
 /// The hosts text with ServeForge's block replaced (or removed when `names` is empty).
 /// Everything outside the block is kept byte for byte; the line ending style is kept.
 pub fn merge(existing: &str, names: &[String]) -> String {
     let crlf = existing.contains("\r\n") || existing.is_empty();
     let nl = if crlf { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
     let mut kept: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for line in existing.split_inclusive('\n') {
-        let t = line.trim();
-        if t == BEGIN {
-            inside = true;
-            continue;
-        }
-        if t == END && inside {
-            inside = false;
-            continue;
-        }
-        if !inside {
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim() != BEGIN {
             kept.push(line);
+            i += 1;
+            continue;
+        }
+        match lines[i + 1..].iter().position(|l| l.trim() == END) {
+            // A whole block: drop it, markers included.
+            Some(n) => i += n + 2,
+            // A block whose end marker was deleted by hand: drop the marker
+            // and only the lines ServeForge itself writes; never the rest of
+            // the file.
+            None => {
+                i += 1;
+                while i < lines.len() && is_own_entry(lines[i]) {
+                    i += 1;
+                }
+            }
         }
     }
     let mut out: String = kept.concat();
@@ -181,6 +196,25 @@ mod tests {
         // LF files stay LF.
         let lf = merge("127.0.0.1 x\n", &["a.test".into()]);
         assert!(!lf.contains('\r'));
+    }
+
+    #[test]
+    fn block_without_end_marker_never_eats_the_rest_of_the_file() {
+        // The user deleted "# END ServeForge" by hand; their own lines below
+        // the block must survive the next sync.
+        let broken = format!(
+            "127.0.0.1 before\r\n{BEGIN}\r\n127.0.0.1  shop.test\r\n::1        shop.test\r\n10.0.0.5 nas.home\r\n127.0.0.1 after\r\n"
+        );
+        let out = merge(&broken, &["blog.test".into()]);
+        assert!(out.contains("127.0.0.1 before\r\n"));
+        assert!(out.contains("10.0.0.5 nas.home\r\n"));
+        assert!(out.contains("127.0.0.1 after\r\n"));
+        assert!(!out.contains("shop.test"));
+        assert_eq!(out.matches(BEGIN).count(), 1);
+        assert_eq!(managed_names(&out), vec!["blog.test".to_string()]);
+        // Removing everything keeps the user's lines too.
+        let none = merge(&broken, &[]);
+        assert_eq!(none, "127.0.0.1 before\r\n10.0.0.5 nas.home\r\n127.0.0.1 after\r\n");
     }
 
     #[test]
