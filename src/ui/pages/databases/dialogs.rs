@@ -546,26 +546,77 @@ impl DatabasesPage {
                 *error = Some(e);
                 return true;
             }
-            if sh.demo {
-                sh.toast("The demo does not change any password.", false);
-                return false;
+            if let Err(e) = self.change_password(ctx, sh, engine, new.clone()) {
+                *error = Some(e);
+                return true;
             }
-            let sealed = match crate::sys::seal(new) {
-                Ok(s) => s,
-                Err(e) => {
-                    *error = Some(format!("Could not encrypt the password: {e}"));
-                    return true;
-                }
-            };
-            let pw = new.clone();
-            self.act(ctx, sh, engine, "Changing the password", After::Password(engine, sealed), move |c| {
-                c.set_admin_password(&pw)
-                    .map(|_| "Password changed. phpMyAdmin and Adminer use the new one.".to_string())
-            });
             return false;
         }
         true
     }
+
+    /// Changes the administrator password on the server, then stores it sealed.
+    ///
+    /// The worker saves the settings file itself as soon as the server took the
+    /// new password, so closing ServeForge right then cannot lose it; the page
+    /// then updates its own copy of the settings and the tools' configuration.
+    pub(super) fn change_password(&mut self, ctx: &egui::Context, sh: &mut Shared, engine: Engine, new: String) -> Result<(), String> {
+        if sh.demo {
+            sh.toast("The demo does not change any password.", false);
+            return Ok(());
+        }
+        let sealed = crate::sys::seal(&new).map_err(|e| format!("Could not encrypt the password: {e}"))?;
+        let app_dir = sh.app_dir.clone();
+        let stored = sealed.clone();
+        self.act(ctx, sh, engine, "Changing the password", After::Password(engine, sealed), move |c| {
+            set_admin_password(c, &new)?;
+            let mut s = crate::settings::Settings::load(&app_dir);
+            match engine {
+                Engine::Postgres => s.pg_password = stored,
+                _ => s.db_root_password = stored,
+            }
+            Ok(match s.save(&app_dir) {
+                Ok(()) => "Password changed. phpMyAdmin and Adminer use the new one.".to_string(),
+                Err(e) => format!("Password changed. {e}"),
+            })
+        });
+        Ok(())
+    }
+}
+
+/// Changes the administrator password.
+///
+/// MariaDB and MySQL have one root account per host (127.0.0.1, ::1,
+/// localhost…). All of them change in one client session: once the first one
+/// has the new password, a new connection with the old one is refused.
+fn set_admin_password(c: &db::Conn, new: &str) -> Result<(), String> {
+    if c.engine == Engine::Postgres {
+        return c.set_admin_password(new);
+    }
+    let hosts: Vec<String> = c
+        .query(None, "SELECT host FROM mysql.user WHERE user = 'root'")?
+        .rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect();
+    let sql = root_password_sql(&hosts, new).ok_or("The root account was not found.")?;
+    c.exec(None, &sql)
+}
+
+/// One statement list that gives the local root accounts the same password.
+///
+/// Root accounts for other host names (the Windows setup adds one for the PC's
+/// name) are left alone: with name resolution off they cannot be used, and
+/// MariaDB refuses to change them, which would stop the whole list.
+pub fn root_password_sql(hosts: &[String], new: &str) -> Option<String> {
+    let local: Vec<&String> = hosts.iter().filter(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1")).collect();
+    (!local.is_empty()).then(|| {
+        local
+            .iter()
+            .map(|h| format!("ALTER USER 'root'@{} IDENTIFIED BY {}", db::my_str(h), db::my_str(new)))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
 }
 
 /// What is wrong with a new password, if anything.
@@ -602,6 +653,17 @@ mod tests {
         assert!(new_name_problem("shop", &list).is_some());
         assert!(new_name_problem("bad name", &list).is_some());
         assert!(new_name_problem("blog", &list).is_none());
+    }
+
+    #[test]
+    fn root_password_in_one_session() {
+        let hosts = vec!["127.0.0.1".to_string(), "my-pc".to_string(), "localhost".to_string()];
+        assert_eq!(
+            root_password_sql(&hosts, "it's").as_deref(),
+            Some("ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY 'it''s'; ALTER USER 'root'@'localhost' IDENTIFIED BY 'it''s'")
+        );
+        assert_eq!(root_password_sql(&[], "x"), None);
+        assert_eq!(root_password_sql(&["my-pc".to_string()], "x"), None);
     }
 
     #[test]
