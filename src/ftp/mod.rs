@@ -1,1 +1,290 @@
-//! The FTP / FTPS / SFTP client. Placeholder.
+//! The FTP / FTPS / SFTP client and a small local FTP server for testing.
+//!
+//! * [`client`]: one trait ([`client::Remote`]) over the three protocols,
+//!   with [`ftp`] (plain FTP, explicit and implicit FTPS) and [`sftp`] (SSH).
+//! * [`known_hosts`]: SSH host keys and pinned FTPS certificates.
+//! * [`sites`]: the site manager store; passwords are sealed with DPAPI.
+//! * [`session`]: one browsing worker thread per open tab.
+//! * [`queue`]: the transfer queue and its workers (a separate connection).
+//! * [`server`]: a local FTP server serving one folder.
+//! * [`listing`]: LIST (UNIX, Windows/IIS) and MLSD parsing.
+//! * [`demo`]: invented sites, listings and transfers for the demo mode.
+
+pub mod client;
+pub mod demo;
+pub mod ftp;
+pub mod known_hosts;
+pub mod listing;
+pub mod queue;
+pub mod server;
+pub mod session;
+pub mod sftp;
+pub mod sites;
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The protocols the client speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    Ftp,
+    /// FTP, then `AUTH TLS` on the same connection.
+    FtpsExplicit,
+    /// TLS from the first byte (usually port 990).
+    FtpsImplicit,
+    Sftp,
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 4] = [
+        Protocol::Ftp,
+        Protocol::FtpsExplicit,
+        Protocol::FtpsImplicit,
+        Protocol::Sftp,
+    ];
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Ftp | Protocol::FtpsExplicit => 21,
+            Protocol::FtpsImplicit => 990,
+            Protocol::Sftp => 22,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Ftp => "FTP",
+            Protocol::FtpsExplicit => "FTPS",
+            Protocol::FtpsImplicit => "FTPS implicit",
+            Protocol::Sftp => "SFTP",
+        }
+    }
+
+    /// Whether passwords and files travel encrypted.
+    pub fn encrypted(self) -> bool {
+        self != Protocol::Ftp
+    }
+
+    /// Whether the passive / active choice applies.
+    pub fn is_ftp(self) -> bool {
+        self != Protocol::Sftp
+    }
+
+    pub fn index(self) -> usize {
+        Protocol::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
+}
+
+/// One entry of a folder listing, local or remote.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub size: u64,
+    /// Modification time, Unix seconds (UTC).
+    pub mtime: Option<i64>,
+    /// `rwxr-xr-x` style permissions when the server reports them.
+    pub perms: String,
+}
+
+/// The ServeForge FTP folder: `<app_dir>\ftp`.
+pub fn ftp_dir(app_dir: &Path) -> PathBuf {
+    app_dir.join("ftp")
+}
+
+/// Joins a remote folder and a name with exactly one `/`.
+pub fn rjoin(dir: &str, name: &str) -> String {
+    if name.starts_with('/') {
+        return name.to_string();
+    }
+    if dir.is_empty() {
+        return name.to_string();
+    }
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// The parent of a remote path (`/a/b` -> `/a`, `/a` -> `/`, `/` -> `/`).
+pub fn rparent(path: &str) -> String {
+    let t = path.trim_end_matches('/');
+    match t.rfind('/') {
+        Some(0) | None => {
+            if path.starts_with('/') {
+                "/".into()
+            } else {
+                ".".into()
+            }
+        }
+        Some(i) => t[..i].to_string(),
+    }
+}
+
+/// The last component of a remote path.
+pub fn rname(path: &str) -> &str {
+    let t = path.trim_end_matches('/');
+    match t.rfind('/') {
+        Some(i) => &t[i + 1..],
+        None => t,
+    }
+}
+
+/// Lists a local folder. Hidden and system entries are kept; `.`/`..` are not.
+pub fn list_local(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let Ok(e) = e else { continue };
+        let Ok(ft) = e.file_type() else { continue };
+        let md = e.metadata().ok();
+        let is_link = ft.is_symlink();
+        let is_dir = if is_link {
+            std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false)
+        } else {
+            ft.is_dir()
+        };
+        out.push(Entry {
+            name: e.file_name().to_string_lossy().into_owned(),
+            is_dir,
+            is_link,
+            size: if is_dir { 0 } else { md.as_ref().map(|m| m.len()).unwrap_or(0) },
+            mtime: md.as_ref().and_then(|m| m.modified().ok()).map(system_to_unix),
+            perms: String::new(),
+        });
+    }
+    Ok(out)
+}
+
+pub fn system_to_unix(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+/// The drive roots that exist (`C:\`, `D:\`...).
+pub fn drives() -> Vec<PathBuf> {
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char)))
+        .collect()
+}
+
+/// "2024-05-01 14:03" in local time.
+pub fn fmt_time(unix: i64) -> String {
+    let local = to_local(unix);
+    let (y, m, d) = listing::civil_from_days(local.div_euclid(86_400));
+    let secs = local.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+/// Shifts Unix seconds by the local time zone offset (including daylight saving).
+fn to_local(unix: i64) -> i64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    let ticks = (unix + 11_644_473_600).max(0) as u64 * 10_000_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local = FILETIME::default();
+    if unsafe { FileTimeToLocalFileTime(&ft, &mut local) }.is_err() {
+        return unix;
+    }
+    let lt = ((local.dwHighDateTime as u64) << 32) | local.dwLowDateTime as u64;
+    (lt / 10_000_000) as i64 - 11_644_473_600
+}
+
+/// Speed and time helpers for the transfer queue.
+pub fn fmt_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// A name that does not exist yet: `name (1).ext`, `name (2).ext`...
+pub fn free_name(name: &str, exists: impl Fn(&str) -> bool) -> String {
+    if !exists(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    for n in 1..10_000 {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem} ({}){ext}", crate::sys::random_token(6))
+}
+
+/// A fresh scratch folder for tests: under `SF_TEST_TMP` when set, else the temp folder.
+#[cfg(test)]
+pub(crate) fn test_dir(tag: &str) -> PathBuf {
+    let base = std::env::var_os("SF_TEST_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("sf-ftp-{tag}-{}", crate::sys::random_token(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_paths() {
+        assert_eq!(rjoin("/", "a"), "/a");
+        assert_eq!(rjoin("/www", "a b.txt"), "/www/a b.txt");
+        assert_eq!(rjoin("/www/", "x"), "/www/x");
+        assert_eq!(rparent("/www/site"), "/www");
+        assert_eq!(rparent("/www"), "/");
+        assert_eq!(rparent("/"), "/");
+        assert_eq!(rname("/www/site/"), "site");
+        assert_eq!(rname("file"), "file");
+    }
+
+    #[test]
+    fn free_names() {
+        let taken = ["a.txt", "a (1).txt", "noext"];
+        let exists = |n: &str| taken.contains(&n);
+        assert_eq!(free_name("b.txt", exists), "b.txt");
+        assert_eq!(free_name("a.txt", exists), "a (2).txt");
+        assert_eq!(free_name("noext", exists), "noext (1)");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(fmt_duration(65), "1:05");
+        assert_eq!(fmt_duration(3725), "1:02:05");
+    }
+
+    #[test]
+    fn local_listing_and_time() {
+        let dir = test_dir("list");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f.txt"), b"12345").unwrap();
+        let mut l = list_local(&dir).unwrap();
+        l.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].name.as_str(), l[0].size, l[0].is_dir), ("f.txt", 5, false));
+        assert!(l[1].is_dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fmt_time(0).len(), 16);
+        assert!(!drives().is_empty());
+    }
+}
