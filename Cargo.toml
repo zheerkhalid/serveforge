@@ -27,6 +27,9 @@ rfd = { version = "0.15", default-features = false }
 # Downloads of components (TLS through Windows SChannel, no OpenSSL).
 ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
+# FTPS uses SChannel directly: one credential per session, so data
+# connections resume the control connection's TLS session.
+schannel = "0.1"
 # Integrity of every download, and archives.
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
