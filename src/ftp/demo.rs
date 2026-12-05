@@ -95,7 +95,7 @@ pub fn queue(tab: u64) -> Queue {
     let items = [
         (Direction::Upload, "index.php", 6_544, 6_544, State::Done, 0.0),
         (Direction::Upload, "sitemap.xml", 51_002, 51_002, State::Done, 0.0),
-        (Direction::Upload, "assets\\hero-2x.webp", 2_841_130, 1_706_000, State::Running, 1_240_000.0),
+        (Direction::Upload, "assets\\hero-2x.webp", 2_841_130, 706_000, State::Running, 1_240_000.0),
         (Direction::Download, "backup-2026-11-19.sql.gz", 48_331_904, 12_402_112, State::Running, 3_480_000.0),
         (Direction::Upload, "assets\\app.js", 412_880, 0, State::Queued, 0.0),
         (Direction::Upload, "vendor\\autoload.php", 771, 0, State::Queued, 0.0),

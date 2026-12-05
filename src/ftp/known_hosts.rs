@@ -138,6 +138,7 @@ pub struct Trust {
 
 impl Trust {
     /// Ok when the key is remembered or was accepted for this session.
+    #[allow(clippy::result_large_err)]
     pub fn verify(
         &self,
         host: &str,

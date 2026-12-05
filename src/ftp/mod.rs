@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod demo;
+#[allow(clippy::module_inception)]
 pub mod ftp;
 pub mod known_hosts;
 pub mod listing;
@@ -233,6 +234,43 @@ pub fn free_name(name: &str, exists: impl Fn(&str) -> bool) -> String {
     format!("{stem} ({}){ext}", crate::sys::random_token(6))
 }
 
+/// How a file in one pane compares with the file of the same name in the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Diff {
+    /// Not on the other side.
+    Only,
+    /// Modified later than the other side's copy.
+    Newer,
+    /// Modified earlier.
+    Older,
+    /// Same time (or unknown), different size.
+    Size,
+}
+
+/// Compares the files of `this` with `other` (folders are ignored). Times
+/// within `slack` seconds count as equal: FTP listings are often rounded to
+/// the minute and may be in another time zone.
+pub fn compare_listings(this: &[Entry], other: &[Entry], slack: i64) -> std::collections::HashMap<String, Diff> {
+    let theirs: std::collections::HashMap<&str, &Entry> =
+        other.iter().filter(|e| !e.is_dir).map(|e| (e.name.as_str(), e)).collect();
+    let mut out = std::collections::HashMap::new();
+    for e in this.iter().filter(|e| !e.is_dir) {
+        let d = match theirs.get(e.name.as_str()) {
+            None => Some(Diff::Only),
+            Some(o) => match (e.mtime, o.mtime) {
+                (Some(a), Some(b)) if a > b + slack => Some(Diff::Newer),
+                (Some(a), Some(b)) if a + slack < b => Some(Diff::Older),
+                _ if e.size != o.size => Some(Diff::Size),
+                _ => None,
+            },
+        };
+        if let Some(d) = d {
+            out.insert(e.name.clone(), d);
+        }
+    }
+    out
+}
+
 /// A fresh scratch folder for tests: under `SF_TEST_TMP` when set, else the temp folder.
 #[cfg(test)]
 pub(crate) fn test_dir(tag: &str) -> PathBuf {
@@ -267,6 +305,22 @@ mod tests {
         assert_eq!(free_name("b.txt", exists), "b.txt");
         assert_eq!(free_name("a.txt", exists), "a (2).txt");
         assert_eq!(free_name("noext", exists), "noext (1)");
+    }
+
+    #[test]
+    fn compare() {
+        let f = |n: &str, size: u64, t: i64| Entry { name: n.into(), size, mtime: Some(t), ..Entry::default() };
+        let local = vec![f("a", 1, 1000), f("b", 1, 5000), f("c", 2, 1000), f("d", 1, 1000), f("same", 3, 1000)];
+        let remote = vec![f("b", 1, 1000), f("c", 3, 1030), f("d", 1, 9000), f("same", 3, 1050), f("r", 1, 1)];
+        let m = compare_listings(&local, &remote, 120);
+        assert_eq!(m.get("a"), Some(&Diff::Only));
+        assert_eq!(m.get("b"), Some(&Diff::Newer));
+        assert_eq!(m.get("c"), Some(&Diff::Size));
+        assert_eq!(m.get("d"), Some(&Diff::Older));
+        assert_eq!(m.get("same"), None);
+        let back = compare_listings(&remote, &local, 120);
+        assert_eq!(back.get("r"), Some(&Diff::Only));
+        assert_eq!(back.get("d"), Some(&Diff::Newer));
     }
 
     #[test]

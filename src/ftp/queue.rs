@@ -488,11 +488,19 @@ impl TransferWorker {
         TransferWorker { stop, queue, thread }
     }
 
+    /// Asks the worker to stop. A transfer stops at its next block; a thread
+    /// stuck in a network call is left to finish on its own (no UI freeze).
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.queue.notify();
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !t.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
