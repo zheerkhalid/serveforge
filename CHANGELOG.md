@@ -33,6 +33,10 @@ A review release: security hardening, safer shutdowns, non-ASCII folders, and fi
 - **Adminer opens the selected database**, PostgreSQL included, instead of the server page.
 - **A blank PHP site gets its own database** when MariaDB or MySQL is running. It comes with a `db.php` holding the settings, and the start page shows whether the database connects.
 - **First run:** after "Install the recommended set" finishes, ServeForge starts the web server, PHP and MariaDB itself, then opens Sites and names the next step.
+- **FTPS with TLS 1.3.** Uploads used to stall under TLS 1.3, so 1.0.0 stopped at TLS 1.2. The cause: unread session tickets made Windows reset the data connection. The client now closes data connections cleanly, and a server whose data connections still fail under TLS 1.3 is switched to TLS 1.2 for the rest of the run.
+- **TLS session reuse on FTPS data connections**, which vsftpd (`require_ssl_reuse`), FileZilla Server and others demand. One SChannel credential is shared per session.
+- **SFTP with Ed25519 keys in OpenSSH format**, plain or passphrase-protected, and an SSH agent fallback (Windows OpenSSH agent or Pageant). Unsupported key types (new-format RSA, ECDSA, `.ppk`) get a message that says what to do.
+- **Recursive Upload / Download newer** in the FTP client, with a Subfolders switch, a Stop button, and limits of 16 levels and 50,000 entries.
 - `--demo --view sites-new`, `db-new`, `db-users`, `db-password`, `db-import` and `db-delete` open those dialogs, for review and screenshots.
 
 ## [1.0.0] - 2026-12-05

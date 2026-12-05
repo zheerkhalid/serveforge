@@ -22,7 +22,7 @@ Run Apache or nginx, several PHP versions side by side, MariaDB, MySQL, PostgreS
   <img alt="Databases" src="https://img.shields.io/badge/MariaDB%20%C2%B7%20MySQL%20%C2%B7%20PostgreSQL%20%C2%B7%20Redis-1F7FC4?style=flat-square" />
   <img alt="Downloads verified" src="https://img.shields.io/badge/downloads-SHA--256%20verified-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-146%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-167%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -202,6 +202,9 @@ ServeForge.exe --demo                                  invented data, changes no
 - **Databases stop cleanly when Windows signs out or shuts down**, as long as ServeForge is open (in the window or the notification area). If you close ServeForge and leave the databases running, stop them before signing out, or use the Windows-service mode.
 - **Upgrading MariaDB or MySQL** keeps your databases: the newer version starts from a copy of the older version's data. PostgreSQL major versions keep separate data; move databases with export and import.
 - **Folders with Kurdish, Arabic or other non-ASCII names** work for the stack folder and for sites. Sites get `xn--...localhost` addresses, which browsers show in the original letters. PHP gets ASCII paths through 8.3 names or junctions in `%LOCALAPPDATA%\ServeForge\ascii`.
+- **SFTP keys:** Ed25519 keys work as `ssh-keygen` makes them, with or without a passphrase, and keys held by a running SSH agent (Windows OpenSSH agent or Pageant) are used too. RSA keys must be in PEM format; convert a copy with `ssh-keygen -p -m PEM -f <key>`. ECDSA keys and PuTTY `.ppk` files are not supported.
+- **FTPS** uses TLS 1.2 or 1.3 and reuses the TLS session on data connections, as vsftpd (`require_ssl_reuse`) and FileZilla Server require. If a server's data connections fail under TLS 1.3, ServeForge uses TLS 1.2 for that server until it restarts.
+- **Folder sync** (Upload / Download newer) compares subfolders too, up to 16 levels and 50,000 entries; linked folders are not followed.
 - **Nothing is sent anywhere.** No telemetry. The only network requests are the downloads you start and the catalog update check.
 - Generated configuration files can be edited. ServeForge notices the edit and keeps your version until you choose "Reset to default".
 
