@@ -11,6 +11,7 @@
 
 pub mod catalog;
 pub mod db;
+pub mod env;
 pub mod certs;
 pub mod cli;
 pub mod ftp;
@@ -19,6 +20,7 @@ pub mod hosts;
 pub mod installer;
 pub mod mail;
 pub mod paths;
+pub mod scaffold;
 pub mod selftest;
 pub mod services;
 pub mod settings;
