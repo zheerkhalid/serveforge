@@ -1,8 +1,15 @@
 //! Application state and the window frame (header, navigation rail, dialogs,
 //! toasts, screenshots).
 
+use super::control::Controller;
 use super::ftp_view::FtpView;
 use super::mail_view::MailView;
+use super::pages::{
+    components::ComponentsPage, databases::DatabasesPage, logs::LogsPage, php::PhpPage,
+    services::ServicesPage, settings::SettingsPage, sites::SitesPage, tools::ToolsPage,
+};
+use crate::tray::{self, Tray, TrayEvent};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use super::shared::Shared;
 use super::theme::{self, pal_ctx, regular, semibold, Icon};
 use super::widgets;
@@ -76,6 +83,26 @@ pub struct App {
     shot: Option<Shot>,
     pub(super) mail: MailView,
     pub(super) ftp: FtpView,
+    pub(super) ctl: Controller,
+    services: ServicesPage,
+    sites: SitesPage,
+    databases: DatabasesPage,
+    php: PhpPage,
+    components: ComponentsPage,
+    logs: LogsPage,
+    tools: ToolsPage,
+    settings_page: SettingsPage,
+    tray: Option<Tray>,
+    tray_tx: Sender<TrayEvent>,
+    tray_rx: Receiver<TrayEvent>,
+    hwnd: isize,
+    exiting: bool,
+    welcome_open: bool,
+    autostart: bool,
+    started_once: bool,
+    minimize_pending: bool,
+    exit_dialog: bool,
+    exit_confirmed: bool,
 }
 
 /// Starts the window.
@@ -110,7 +137,7 @@ impl App {
             settings::app_dir()
         };
         let mut settings = if options.demo {
-            Settings::default()
+            super::demo::settings()
         } else {
             Settings::load(&app_dir)
         };
@@ -137,6 +164,17 @@ impl App {
         };
         let mail = MailView::new(&sh);
         let ftp = FtpView::new(&sh);
+        let ctl = Controller::new(sh.app_dir.clone(), &sh.settings, sh.demo, ctx);
+        let (tray_tx, tray_rx) = channel();
+        let services = ServicesPage::new(&sh);
+        let sites = SitesPage::new(&sh);
+        let databases = DatabasesPage::new(&sh);
+        let php = PhpPage::new(&sh);
+        let components = ComponentsPage::new(&sh);
+        let logs = LogsPage::new(&sh);
+        let tools = ToolsPage::new(&sh);
+        let settings_page = SettingsPage::new(&sh);
+        let welcome_open = !sh.demo && !sh.settings.welcomed && options.screenshot.is_none();
         let mut app = App {
             sh,
             tab: Tab::Dashboard,
@@ -148,11 +186,34 @@ impl App {
                 frames: 0,
                 requested: false,
             }),
+            services,
+            sites,
+            databases,
+            php,
+            components,
+            logs,
+            tools,
+            settings_page,
             mail,
             ftp,
+            ctl,
+            tray: None,
+            tray_tx,
+            tray_rx,
+            hwnd: 0,
+            exiting: false,
+            welcome_open,
+            autostart: options.autostart,
+            started_once: false,
+            minimize_pending: options.autostart,
+            exit_dialog: false,
+            exit_confirmed: false,
         };
+        if view_is_welcome(options.view.as_deref()) {
+            app.welcome_open = true;
+        }
         if let Some(view) = options.view.as_deref() {
-            if view == "about" {
+            if view == "about" || view == "welcome" {
                 app.about_open = true;
             } else if let Some(tab) = Tab::from_name(view) {
                 app.tab = tab;
@@ -410,6 +471,245 @@ impl App {
             });
     }
 
+    /// Controller messages, service autostart, settings that changed elsewhere.
+    fn pump(&mut self, ctx: &egui::Context) {
+        if self.ctl.pump(&mut self.sh.settings, ctx) {
+            self.sh.touch_settings();
+        }
+        for (text, error) in std::mem::take(&mut self.ctl.notes) {
+            if text.starts_with("Scheduled backup finished") {
+                self.ctl.backup_finished();
+            }
+            if error {
+                if let Some(tray) = &self.tray {
+                    if !self.window_visible() {
+                        tray.notify("ServeForge", &text, true);
+                    }
+                }
+            }
+            self.sh.toast(text, error);
+        }
+        if !self.started_once && !self.sh.demo && self.shot.is_none() {
+            self.started_once = true;
+            if (self.autostart || self.sh.settings.start_services_on_launch) && self.sh.settings.welcomed {
+                self.ctl.start_all(&self.sh.settings);
+            }
+        }
+        if self.sh.settings_dirty {
+            // Settings that change the stack (ports, server, domains) rebuild the plan.
+            self.ctl.refresh_plan(&self.sh.settings);
+        }
+    }
+
+    fn window_visible(&self) -> bool {
+        self.hwnd == 0 || unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(windows::Win32::Foundation::HWND(self.hwnd as *mut _)).as_bool() }
+    }
+
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        if self.sh.demo || self.shot.is_some() {
+            return;
+        }
+        if self.tray.is_none() {
+            if self.hwnd == 0 {
+                self.hwnd = tray::find_thread_window();
+            }
+            if self.hwnd != 0 {
+                let wake = ctx.clone();
+                self.tray = Tray::start(self.hwnd, self.tray_tx.clone(), Box::new(move || wake.request_repaint()));
+                if let Some(t) = &self.tray {
+                    t.set_enabled(self.sh.settings.tray_icon);
+                }
+            }
+        }
+        if self.minimize_pending && self.hwnd != 0 {
+            self.minimize_pending = false;
+            if self.sh.settings.start_minimized || self.autostart {
+                if self.sh.settings.tray_icon && self.tray.is_some() {
+                    tray::hide_window(self.hwnd);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
+        }
+        while let Ok(event) = self.tray_rx.try_recv() {
+            match event {
+                TrayEvent::Show => {
+                    tray::show_window(self.hwnd);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayEvent::Exit => {
+                    self.exiting = true;
+                    self.exit_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                TrayEvent::StartAll => self.ctl.start_all(&self.sh.settings),
+                TrayEvent::StopAll => self.ctl.stop_all(),
+                TrayEvent::OpenLocalhost => {
+                    let p = self.sh.settings.ports.http;
+                    let _ = crate::sys::open_url(&crate::sites::port_url("http", "localhost", p, 80));
+                }
+                TrayEvent::OpenMail => {
+                    let _ = crate::sys::open_url(&format!("http://127.0.0.1:{}/", self.sh.settings.ports.mail_web));
+                }
+                TrayEvent::OpenFolder => {
+                    let _ = crate::sys::open_folder(&self.ctl.plan.layout.www);
+                }
+            }
+        }
+        if let Some(t) = &self.tray {
+            let running = self.ctl.status.values().filter(|s| s.running).count();
+            t.set_tooltip(&format!("ServeForge: {running} of {} services running", self.ctl.services.len()));
+        }
+    }
+
+    /// Closing the window: to the notification area when asked; otherwise
+    /// ask once whether to stop the running services (unless a setting decides).
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if self.sh.demo || self.shot.is_some() {
+            return;
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if !self.exiting && self.sh.settings.close_to_tray && self.sh.settings.tray_icon && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_window(self.hwnd);
+            return;
+        }
+        if self.exit_confirmed {
+            return;
+        }
+        let jobs = !self.ctl.busy.is_empty() || !self.ctl.installs.is_empty();
+        if jobs {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.exiting = false;
+            tray::show_window(self.hwnd);
+            self.exit_dialog = true;
+        }
+    }
+
+    fn exit_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.exit_dialog {
+            return;
+        }
+        let mut close = false;
+        let mut quit = false;
+        let dismissed = widgets::modal(ctx, "exit", 440.0, |ui| {
+            widgets::modal_title(ui, "Work is still in progress");
+            widgets::para(ui, "A download or a service start is still running. If you exit now it is cancelled; you can do it again later.");
+            ui.add_space(10.0);
+            widgets::button_row(ui, |ui| {
+                if widgets::danger_button(ui, "Exit anyway", true).clicked() {
+                    quit = true;
+                }
+                if widgets::ghost_button(ui, "Keep working").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if quit {
+            self.exit_dialog = false;
+            self.exit_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if close || dismissed {
+            self.exit_dialog = false;
+        }
+    }
+
+    /// First run: explain what ServeForge does and offer the recommended set.
+    fn welcome_dialog(&mut self, ctx: &egui::Context) {
+        if !self.welcome_open {
+            return;
+        }
+        let p = pal_ctx(ctx);
+        let mut done = false;
+        let mut install = false;
+        let set = [
+            ("apache", "Apache web server"),
+            ("php", "PHP"),
+            ("mariadb", "MariaDB database"),
+            ("phpmyadmin", "phpMyAdmin"),
+            ("adminer", "Adminer"),
+            ("cacert", "Root certificates for PHP (HTTPS requests)"),
+            ("composer", "Composer"),
+        ];
+        let dismissed = widgets::modal(ctx, "welcome", 560.0, |ui| {
+            widgets::modal_title(ui, "Welcome to ServeForge");
+            widgets::para(
+                ui,
+                "ServeForge runs web servers, PHP and databases for local development. Nothing is bundled: \
+                 each component is downloaded from its official source when you ask for it, checked with \
+                 SHA-256 and kept in one folder.",
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new("The recommended set").font(semibold(15.0)));
+            let mut total = 0u64;
+            for (id, label) in set {
+                if let Some(v) = self.ctl.catalog.recommended(id) {
+                    total += v.size;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(Icon::DONE.glyph()).color(p.accent));
+                        ui.label(format!("{label} {}", v.version));
+                        ui.label(RichText::new(crate::paths::fmt_bytes(v.size)).color(p.faint));
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "About {} to download. Stack folder: {}",
+                    crate::paths::fmt_bytes(total),
+                    self.ctl.plan.layout.root.display()
+                ))
+                .color(p.muted)
+                .size(13.0),
+            );
+            ui.label(
+                RichText::new("Each component keeps its own licence; see the Components page. You can add nginx, PostgreSQL, MySQL, Redis, Node.js and more there.")
+                    .color(p.muted)
+                    .size(13.0),
+            );
+            if !crate::sys::vc_runtime_installed() {
+                ui.add_space(6.0);
+                widgets::note_card(
+                    ui,
+                    Icon::WARNING,
+                    p.warn,
+                    "Microsoft Visual C++ runtime missing",
+                    "Apache, PHP and the databases need the Visual C++ 2015-2022 runtime (x64). Get it from Microsoft (Tools page has the link).",
+                );
+            }
+            ui.add_space(10.0);
+            widgets::button_row(ui, |ui| {
+                if widgets::primary_button(ui, "Install the recommended set", true).clicked() {
+                    install = true;
+                }
+                if widgets::ghost_button(ui, "I will choose myself").clicked() {
+                    done = true;
+                }
+            });
+        });
+        if install {
+            for (id, _) in set {
+                if let Some(v) = self.ctl.catalog.recommended(id).map(|v| v.version.clone()) {
+                    if !crate::installer::is_installed(&self.ctl.plan.layout, id, &v) {
+                        self.ctl.install(id, &v);
+                    }
+                }
+            }
+            self.tab = Tab::Components;
+            done = true;
+        }
+        if done || dismissed {
+            self.welcome_open = false;
+            if !self.sh.demo {
+                self.sh.settings.welcomed = true;
+                self.sh.touch_settings();
+            }
+        }
+    }
+
     fn save_settings_if_dirty(&mut self) {
         if !self.sh.settings_dirty {
             return;
@@ -421,6 +721,9 @@ impl App {
         self.sh.settings.sanitize();
         if let Err(e) = self.sh.settings.save(&self.sh.app_dir) {
             self.sh.toast(e, true);
+        }
+        if let Some(t) = &self.tray {
+            t.set_enabled(self.sh.settings.tray_icon);
         }
     }
 }
@@ -465,6 +768,9 @@ fn rail_item(ui: &mut egui::Ui, active: bool, icon: Icon, label: &str, count: Op
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+        self.handle_tray(ctx);
+        self.handle_close(ctx);
         self.handle_keys(ctx);
         self.handle_screenshot(ctx);
         self.header(ctx);
@@ -472,13 +778,36 @@ impl eframe::App for App {
         let p = pal_ctx(ctx);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 18)))
-            .show(ctx, |ui| match self.tab {
-                Tab::Mail => self.mail.ui(ui, &mut self.sh),
-                Tab::Ftp => self.ftp.ui(ui, &mut self.sh),
-                _ => widgets::page_header(ui, "ServeForge", "This page is being built.", |_| {}),
+            .show(ctx, |ui| {
+                let (sh, ctl) = (&mut self.sh, &mut self.ctl);
+                match self.tab {
+                    Tab::Dashboard => self.services.ui(ui, sh, ctl),
+                    Tab::Sites => self.sites.ui(ui, sh, ctl),
+                    Tab::Databases => self.databases.ui(ui, sh, ctl),
+                    Tab::Mail => self.mail.ui(ui, sh),
+                    Tab::Ftp => self.ftp.ui(ui, sh),
+                    Tab::Php => self.php.ui(ui, sh, ctl),
+                    Tab::Components => self.components.ui(ui, sh, ctl),
+                    Tab::Logs => self.logs.ui(ui, sh, ctl),
+                    Tab::Tools => self.tools.ui(ui, sh, ctl),
+                    Tab::Settings => self.settings_page.ui(ui, sh, ctl),
+                }
             });
+        {
+            let (sh, ctl) = (&mut self.sh, &mut self.ctl);
+            self.services.dialogs(ctx, sh, ctl);
+            self.sites.dialogs(ctx, sh, ctl);
+            self.databases.dialogs(ctx, sh, ctl);
+            self.php.dialogs(ctx, sh, ctl);
+            self.components.dialogs(ctx, sh, ctl);
+            self.logs.dialogs(ctx, sh, ctl);
+            self.tools.dialogs(ctx, sh, ctl);
+            self.settings_page.dialogs(ctx, sh, ctl);
+        }
         self.mail.dialogs(ctx, &mut self.sh);
         self.ftp.dialogs(ctx, &mut self.sh);
+        self.welcome_dialog(ctx);
+        self.exit_dialog_ui(ctx);
         self.about_dialog(ctx);
         self.toasts_ui(ctx);
         self.save_settings_if_dirty();
@@ -486,6 +815,18 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ftp.shutdown();
+        if !self.sh.demo && self.sh.settings.stop_on_exit && self.ctl.any_running() {
+            // Stop in the foreground: the process is about to end.
+            let plan = self.ctl.plan.clone();
+            let secrets = crate::stack::Secrets::load(&plan.layout, &plan.settings);
+            let ctx = crate::services::Ctx { plan: &plan, secrets: &secrets, own_exe: self.ctl.own_exe.clone() };
+            let running: Vec<&crate::services::Service> =
+                self.ctl.services.iter().filter(|s| self.ctl.is_running(&s.id)).collect();
+            let _ = crate::services::stop_many(&ctx, &running);
+        }
+        if let Some(tray) = &self.tray {
+            tray.stop();
+        }
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -502,4 +843,8 @@ impl eframe::App for App {
             raw_input.events.push(egui::Event::PointerGone);
         }
     }
+}
+
+fn view_is_welcome(view: Option<&str>) -> bool {
+    view == Some("welcome")
 }

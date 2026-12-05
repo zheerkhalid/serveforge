@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use serveforge::cli::{self, Command};
-use serveforge::ui::{self, Options};
+use serveforge::ui;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
