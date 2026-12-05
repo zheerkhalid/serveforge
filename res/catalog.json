@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "revision": "2026-12-01",
+  "components": [
+    {
+      "id": "php", "name": "PHP", "kind": "php",
+      "description": "Placeholder until the real catalog is generated.",
+      "homepage": "https://www.php.net", "license": "PHP-3.01", "license_url": "https://www.php.net/license/3_01.txt",
+      "versions": [ { "version": "8.3.0", "url": "https://windows.php.net/downloads/releases/placeholder.zip", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" } ]
+    },
+    {
+      "id": "apache", "name": "Apache HTTP Server", "kind": "web",
+      "homepage": "https://httpd.apache.org", "license": "Apache-2.0", "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "versions": [ { "version": "2.4.0", "url": "https://www.apachelounge.com/placeholder.zip", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" } ]
+    }
+  ]
+}

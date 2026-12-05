@@ -1,0 +1,229 @@
+//! Sites: every folder in the projects folder is a site with its own local
+//! domain (`name.localhost` or `name.test`). Per-site choices (PHP version,
+//! web server, document root, HTTPS, network sharing, proxy to a Node app)
+//! are kept in `sites.json`; folders without an entry use the defaults.
+
+use crate::settings::{DomainMode, WebServer};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteOptions {
+    /// "8.3" (newest installed 8.3.x) or a full version; empty = the default PHP.
+    pub php: String,
+    /// None = the default web server.
+    pub server: Option<WebServer>,
+    /// The document root relative to the site folder ("public"); empty = detect.
+    pub docroot: String,
+    pub https: bool,
+    /// Shared on the local network at this port (None = this PC only).
+    pub share_port: Option<u16>,
+    /// Pass every request to a local app on this port (Node, Python...).
+    pub proxy_port: Option<u16>,
+    /// Extra host names.
+    pub aliases: Vec<String>,
+    /// What it was created as ("laravel", "wordpress"...), for display.
+    pub kind: String,
+    /// The command that runs the app for proxy sites (e.g. "npm start").
+    pub app_command: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// The folder name, lower-cased and made DNS-safe.
+    pub name: String,
+    pub folder: PathBuf,
+    pub options: SiteOptions,
+}
+
+impl Site {
+    pub fn domain(&self, mode: DomainMode) -> String {
+        format!("{}.{}", self.name, mode.tld())
+    }
+
+    /// The folder the web server serves.
+    pub fn document_root(&self) -> PathBuf {
+        let d = self.options.docroot.trim().trim_matches(['/', '\\']);
+        if !d.is_empty() {
+            if let Some(rel) = crate::installer::safe_relative(d) {
+                return self.folder.join(rel);
+            }
+        }
+        detect_docroot(&self.folder)
+    }
+
+    pub fn server(&self, default: WebServer) -> WebServer {
+        self.options.server.unwrap_or(default)
+    }
+
+    pub fn url(&self, mode: DomainMode, http_port: u16, https_port: u16) -> String {
+        if self.options.https {
+            port_url("https", &self.domain(mode), https_port, 443)
+        } else {
+            port_url("http", &self.domain(mode), http_port, 80)
+        }
+    }
+}
+
+pub fn port_url(scheme: &str, host: &str, port: u16, default: u16) -> String {
+    if port == default {
+        format!("{scheme}://{host}/")
+    } else {
+        format!("{scheme}://{host}:{port}/")
+    }
+}
+
+/// `public` (Laravel, Symfony), `web` (older Symfony, Craft), or the folder itself.
+pub fn detect_docroot(folder: &Path) -> PathBuf {
+    for sub in ["public", "web", "public_html", "htdocs"] {
+        let d = folder.join(sub);
+        if d.join("index.php").exists() || d.join("index.html").exists() {
+            return d;
+        }
+    }
+    folder.to_path_buf()
+}
+
+/// Turns a folder name into a host label: lower case, letters, digits and
+/// hyphens, 1-63 characters, no leading or trailing hyphen.
+pub fn host_label(folder_name: &str) -> Option<String> {
+    let mut s = String::new();
+    for c in folder_name.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            s.push(c);
+        } else if (c == '-' || c == '_' || c == ' ' || c == '.') && !s.ends_with('-') {
+            s.push('-');
+        }
+    }
+    let s = s.trim_matches('-').to_string();
+    (!s.is_empty() && s.len() <= 63).then_some(s)
+}
+
+/// Is this a name a user may type for a new site?
+pub fn valid_new_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Type a name.".into());
+    }
+    if name.len() > 63 {
+        return Err("Use at most 63 characters.".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err("Use lower-case letters, digits and hyphens only.".into());
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return Err("The name cannot start or end with a hyphen.".into());
+    }
+    if ["localhost", "phpmyadmin", "adminer", "mail", "www"].contains(&name) {
+        return Err(format!("\"{name}\" is reserved."));
+    }
+    Ok(())
+}
+
+/// The per-site settings file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteStore {
+    pub sites: BTreeMap<String, SiteOptions>,
+}
+
+impl SiteStore {
+    pub fn load(path: &Path) -> SiteStore {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self).unwrap_or_default())
+            .map_err(|e| format!("Could not save the site settings: {e}"))
+    }
+
+    /// Every folder in `www` as a site, sorted by name.
+    pub fn discover(&self, www: &Path) -> Vec<Site> {
+        let mut out: Vec<Site> = Vec::new();
+        let Ok(rd) = std::fs::read_dir(www) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let fname = e.file_name().to_string_lossy().to_string();
+            if fname.starts_with('.') {
+                continue;
+            }
+            let Some(name) = host_label(&fname) else { continue };
+            if out.iter().any(|s| s.name == name) {
+                continue;
+            }
+            out.push(Site {
+                options: self.sites.get(&name).cloned().unwrap_or_default(),
+                name,
+                folder: e.path(),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels() {
+        assert_eq!(host_label("My Shop"), Some("my-shop".into()));
+        assert_eq!(host_label("blog_v2"), Some("blog-v2".into()));
+        assert_eq!(host_label("---"), None);
+        assert_eq!(host_label("café"), Some("caf".into()));
+        assert!(valid_new_name("shop-2").is_ok());
+        assert!(valid_new_name("Shop").is_err());
+        assert!(valid_new_name("-x").is_err());
+        assert!(valid_new_name("localhost").is_err());
+    }
+
+    #[test]
+    fn discovery_and_docroot() {
+        let d = std::env::temp_dir().join(format!("sf-sites-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Shop/public")).unwrap();
+        std::fs::write(d.join("Shop/public/index.php"), "<?php").unwrap();
+        std::fs::create_dir_all(d.join("blog")).unwrap();
+        std::fs::create_dir_all(d.join(".hidden")).unwrap();
+        std::fs::write(d.join("file.txt"), "x").unwrap();
+        let mut store = SiteStore::default();
+        store.sites.insert(
+            "blog".into(),
+            SiteOptions {
+                php: "7.4".into(),
+                https: true,
+                ..Default::default()
+            },
+        );
+        let sites = store.discover(&d);
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].name, "blog");
+        assert_eq!(sites[0].options.php, "7.4");
+        assert_eq!(sites[1].name, "shop");
+        assert_eq!(sites[1].document_root(), d.join("Shop").join("public"));
+        assert_eq!(sites[0].document_root(), d.join("blog"));
+        assert_eq!(sites[0].domain(DomainMode::Test), "blog.test");
+        assert_eq!(sites[0].url(DomainMode::Localhost, 80, 18443), "https://blog.localhost:18443/");
+        assert_eq!(sites[1].url(DomainMode::Localhost, 80, 443), "http://shop.localhost/");
+        // A docroot that tries to escape the site folder is ignored.
+        let mut s = sites[1].clone();
+        s.options.docroot = "../../Windows".into();
+        assert_eq!(s.document_root(), d.join("Shop").join("public"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
