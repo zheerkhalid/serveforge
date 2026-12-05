@@ -27,6 +27,9 @@ rfd = { version = "0.15", default-features = false }
 # Downloads of components (TLS through Windows SChannel, no OpenSSL).
 ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
+# FTPS uses SChannel directly: one credential per session, so data
+# connections resume the control connection's TLS session.
+schannel = "0.1"
 # Integrity of every download, and archives.
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -42,6 +45,12 @@ mail-parser = "0.11"
 ssh2 = "0.9"
 base64 = "0.22"
 getrandom = "0.2"
+# SFTP: Ed25519 keys in OpenSSH's own format (libssh2 with Windows CNG has
+# no Ed25519 and cannot read that format).
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+bcrypt-pbkdf = "0.10"
+aes = "0.8"
+ctr = "0.9"
 
 [dependencies.windows]
 version = "0.58"

@@ -183,6 +183,10 @@ struct Tab {
     local: Pane,
     remote: Pane,
     compare: bool,
+    /// "Upload / Download newer" also compares the subfolders.
+    subfolders: bool,
+    /// Set while a recursive compare runs (stops it).
+    sync_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Finished jobs seen, to refresh the panes after transfers.
     done_seen: usize,
     demo: bool,
@@ -524,6 +528,8 @@ impl FtpView {
             local,
             remote: Pane::new(true),
             compare: false,
+            subfolders: true,
+            sync_cancel: None,
             done_seen: 0,
             demo: false,
         });
@@ -552,6 +558,8 @@ impl FtpView {
             local,
             remote,
             compare: false,
+            subfolders: true,
+            sync_cancel: None,
             done_seen: 0,
             demo: true,
         });
@@ -633,8 +641,38 @@ impl FtpView {
                         let p = t.remote.path.clone();
                         t.list_remote(p);
                     }
+                    Event::SyncPlan { upload, plan } => {
+                        t.sync_cancel = None;
+                        if plan.items.is_empty() {
+                            sh.toast(
+                                format!("Nothing is newer on this side ({} folder(s) compared).", plan.folders),
+                                false,
+                            );
+                            continue;
+                        }
+                        let dir = if upload { Direction::Upload } else { Direction::Download };
+                        let n = plan.items.len();
+                        {
+                            let mut q = self.queue.lock();
+                            for it in plan.items {
+                                let id = q.add(t.id, dir, it.local, it.remote, it.is_dir, it.size);
+                                // Newer files replace the older copies without asking.
+                                if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
+                                    j.policy = Some(Policy::Overwrite);
+                                }
+                            }
+                        }
+                        self.queue.notify();
+                        self.queue_open = true;
+                        let mut msg = format!("{n} item(s) from {} folder(s) queued.", plan.folders);
+                        if plan.truncated {
+                            msg += " Very deep or very large folders were not compared completely.";
+                        }
+                        sh.toast(msg, plan.truncated);
+                    }
                     Event::Failed(msg) => {
                         t.remote.loading = false;
+                        t.sync_cancel = None;
                         sh.toast(msg, true);
                     }
                     Event::NeedTrust(req) => {
@@ -644,6 +682,7 @@ impl FtpView {
                     Event::Disconnected(msg) => {
                         t.status = Status::Disconnected(msg);
                         t.remote.loading = false;
+                        t.sync_cancel = None;
                     }
                 }
             }
@@ -1203,11 +1242,25 @@ impl FtpView {
                         reconnect = true;
                     }
                     if t.compare {
-                        if widgets::small_button(ui, &Icon::DOWNLOAD.with("Download newer")).clicked() {
-                            sync = Some(false);
-                        }
-                        if widgets::small_button(ui, &Icon::UPLOAD.with("Upload newer")).clicked() {
-                            sync = Some(true);
+                        if let Some(cancel) = &t.sync_cancel {
+                            if widgets::small_button(ui, "Stop").clicked() {
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.label(RichText::new("Comparing subfolders…").color(p.muted));
+                        } else {
+                            if widgets::small_button(ui, &Icon::DOWNLOAD.with("Download newer")).clicked() {
+                                sync = Some(false);
+                            }
+                            if widgets::small_button(ui, &Icon::UPLOAD.with("Upload newer")).clicked() {
+                                sync = Some(true);
+                            }
+                            if widgets::chip(ui, "Subfolders", None, t.subfolders)
+                                .on_hover_text("Upload / Download newer also compares every subfolder (up to 16 levels deep)")
+                                .clicked()
+                            {
+                                t.subfolders = !t.subfolders;
+                            }
                         }
                     }
                     if widgets::chip(ui, &Icon::COMPARE.with("Compare"), None, t.compare)
@@ -1286,6 +1339,26 @@ impl FtpView {
 
     /// Upload (or download) the files that are newer or missing on the other side.
     fn sync_newer(&mut self, sh: &mut Shared, ti: usize, upload: bool) {
+        let t = &mut self.tabs[ti];
+        if t.subfolders && !t.demo {
+            if !t.connected() {
+                sh.toast("Connect first.", true);
+                return;
+            }
+            if t.local.path.is_empty() {
+                sh.toast("Open a folder on the left first (not the drive list).", true);
+                return;
+            }
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            t.sync_cancel = Some(cancel.clone());
+            t.send(Cmd::PlanSync {
+                local: PathBuf::from(&t.local.path),
+                remote: t.remote.path.clone(),
+                upload,
+                cancel,
+            });
+            return;
+        }
         let t = &self.tabs[ti];
         let (from, to) = if upload { (&t.local, &t.remote) } else { (&t.remote, &t.local) };
         let marks = ftp::compare_listings(&from.entries, &to.entries, 120);
@@ -1742,7 +1815,7 @@ impl FtpView {
             });
             if ed.site.protocol == Protocol::Sftp {
                 form_row(ui, lw, "Private key", |ui| {
-                    widgets::text_box(ui, &mut ed.site.key_file, fw - 110.0, "Optional: a key file (PEM)");
+                    widgets::text_box(ui, &mut ed.site.key_file, fw - 110.0, "Optional: a key file (Ed25519, or RSA in PEM)");
                     if widgets::small_button_enabled(ui, "Browse…", !sh.screenshot).clicked() {
                         if let Some(f) = rfd::FileDialog::new().set_title("Private key").pick_file() {
                             ed.site.key_file = f.to_string_lossy().into_owned();

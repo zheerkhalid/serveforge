@@ -2,6 +2,10 @@
 //!
 //! The host key is checked against [`Trust`] right after the key exchange,
 //! before any password or key is sent.
+//!
+//! Login: the key file (OpenSSH-format Ed25519 keys through [`super::sshkey`],
+//! PEM RSA keys through libssh2), then a running SSH agent when there is no
+//! password, then the password.
 
 use super::client::{net_text, ConnectParams, Error, Progress, Remote, Result};
 use super::known_hosts::{fingerprint, KeyKind, Trust};
@@ -53,6 +57,50 @@ impl ssh2::KeyboardInteractivePrompt for Answer<'_> {
     }
 }
 
+/// Logs in with the key file: OpenSSH-format Ed25519 keys are signed here,
+/// other keys (PEM RSA) go to libssh2.
+fn key_login(session: &Session, user: &str, params: &ConnectParams) -> std::result::Result<(), String> {
+    let path = Path::new(&params.key_file);
+    let text = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    if super::sshkey::is_openssh_format(&text) {
+        let key = super::sshkey::parse(&text, &params.passphrase)?;
+        return super::sshkey::userauth(session, user, &key).map_err(|e| e.message().to_string());
+    }
+    let pass = (!params.passphrase.is_empty()).then_some(params.passphrase.as_str());
+    session.userauth_pubkey_file(user, None, path, pass).map_err(|e| {
+        if text.contains("PuTTY-User-Key-File") {
+            "PuTTY .ppk files cannot be used; export the key in OpenSSH format with PuTTYgen.".to_string()
+        } else if text.contains("BEGIN EC PRIVATE KEY") {
+            "ECDSA keys are not supported for SFTP; use an Ed25519 or RSA key.".to_string()
+        } else {
+            e.message().to_string()
+        }
+    })
+}
+
+/// Tries the identities of a running SSH agent (Windows OpenSSH agent or Pageant).
+fn agent_login(session: &Session, user: &str) -> std::result::Result<(), String> {
+    let mut agent = session.agent().map_err(|e| e.message().to_string())?;
+    agent.connect().map_err(|_| "no agent is running".to_string())?;
+    agent.list_identities().map_err(|e| e.message().to_string())?;
+    let ids = agent.identities().map_err(|e| e.message().to_string())?;
+    let mut last = "the agent holds no keys".to_string();
+    // At most a few keys: servers count every attempt (MaxAuthTries).
+    for id in ids.iter().take(3) {
+        match agent.userauth(user, id) {
+            Ok(()) => break,
+            Err(e) => last = e.message().to_string(),
+        }
+    }
+    let _ = agent.disconnect();
+    if session.authenticated() {
+        Ok(())
+    } else {
+        Err(last)
+    }
+}
+
 impl SftpClient {
     pub fn connect(params: &ConnectParams, trust: &Trust) -> Result<SftpClient> {
         let host = params.host.trim();
@@ -97,9 +145,17 @@ impl SftpClient {
         let methods = session.auth_methods(user).unwrap_or("password").to_string();
         let mut errors = Vec::new();
         if !params.key_file.is_empty() && methods.contains("publickey") {
-            let pass = (!params.passphrase.is_empty()).then_some(params.passphrase.as_str());
-            if let Err(e) = session.userauth_pubkey_file(user, None, Path::new(&params.key_file), pass) {
-                errors.push(format!("key: {}", e.message()));
+            if let Err(e) = key_login(&session, user, params) {
+                errors.push(format!("key: {e}"));
+            }
+        }
+        // Keys held by the Windows OpenSSH agent or Pageant (any type, also
+        // Ed25519 and new-format RSA), when no password is there to try.
+        if !session.authenticated() && params.password.is_empty() && methods.contains("publickey") {
+            if let Err(e) = agent_login(&session, user) {
+                if params.key_file.is_empty() {
+                    errors.push(format!("ssh-agent: {e}"));
+                }
             }
         }
         if !session.authenticated() && !params.password.is_empty() && methods.contains("password") {

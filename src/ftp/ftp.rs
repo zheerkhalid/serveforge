@@ -1,5 +1,11 @@
 //! FTP and FTPS (explicit `AUTH TLS` and implicit TLS) on std sockets and
-//! native-tls (Windows SChannel).
+//! Windows SChannel.
+//!
+//! TLS 1.2 and 1.3 are offered. Every connection of a session uses the same
+//! SChannel credential, so data connections resume the control connection's
+//! TLS session (servers that require session reuse accept them). When a data
+//! connection fails under TLS 1.3, that server gets TLS 1.2 for the rest of
+//! the run and the session reconnects.
 //!
 //! Certificates are verified by Windows. When that fails (a self-signed
 //! local server), the connection is opened once more *without* sending any
@@ -11,7 +17,8 @@ use super::client::{net_text, ConnectParams, Error, Progress, Remote, Result};
 use super::known_hosts::{fingerprint, KeyKind, Trust, TrustRequest};
 use super::listing::{parse_ftp_timestamp, parse_list_line, parse_mlsd_line};
 use super::{Entry, Protocol};
-use native_tls::{HandshakeError, TlsConnector, TlsStream};
+use schannel::schannel_cred::{Direction, Protocol as TlsProtocol, SchannelCred};
+use schannel::tls_stream::{Builder as TlsBuilder, HandshakeError, TlsStream};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -90,20 +97,64 @@ impl From<std::io::Error> for Fail {
     }
 }
 
-fn tls_wrap(tcp: TcpStream, domain: &str, mode: &TlsMode) -> std::result::Result<TlsStream<TcpStream>, Fail> {
-    let mut b = TlsConnector::builder();
-    // TLS 1.2 at most: with TLS 1.3, SChannel data connections stalled
-    // mid-upload when several FTPS connections were open at once (seen
-    // against pyftpdlib/OpenSSL). TLS 1.2 is what FTP servers support best.
-    b.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
-    if *mode != TlsMode::Verify {
-        b.danger_accept_invalid_certs(true);
-        b.danger_accept_invalid_hostnames(true);
+/// Servers (`host:port`) whose data connections failed under TLS 1.3 in
+/// this run: later connections to them offer TLS 1.2 at most.
+static TLS12_ONLY: std::sync::Mutex<Vec<(String, u16)>> = std::sync::Mutex::new(Vec::new());
+
+fn tls12_only(host: &str, port: u16) -> bool {
+    TLS12_ONLY
+        .lock()
+        .map(|l| l.iter().any(|(h, p)| *p == port && h.eq_ignore_ascii_case(host)))
+        .unwrap_or(false)
+}
+
+fn remember_tls12_only(host: &str, port: u16) {
+    if let Ok(mut l) = TLS12_ONLY.lock() {
+        if !l.iter().any(|(h, p)| *p == port && h.eq_ignore_ascii_case(host)) {
+            l.push((host.to_string(), port));
+        }
     }
-    let connector = b
-        .build()
-        .map_err(|e| Fail::E(Error::Net(format!("TLS is not available: {e}"))))?;
-    let stream = match connector.connect(domain, tcp) {
+}
+
+/// Is this reply a refused or failed TLS data connection? (522: the data
+/// connection's TLS was refused, e.g. "session reuse required"; 425/426: the
+/// data connection could not be opened or broke.)
+fn data_tls_refused(code: u16) -> bool {
+    matches!(code, 522 | 425 | 426)
+}
+
+/// One SChannel credential for the control connection and every data
+/// connection of a session. SChannel only resumes a TLS session when the same
+/// credential handle and target name are used again, and many servers
+/// (vsftpd `require_ssl_reuse`, FileZilla Server, ProFTPD without
+/// `NoSessionReuseRequired`) refuse data connections that do not resume the
+/// control connection's session.
+fn tls_credential(tls13: bool) -> std::result::Result<SchannelCred, Fail> {
+    let protocols: &[TlsProtocol] = if tls13 {
+        &[TlsProtocol::Tls12, TlsProtocol::Tls13]
+    } else {
+        &[TlsProtocol::Tls12]
+    };
+    SchannelCred::builder()
+        .enabled_protocols(protocols)
+        .acquire(Direction::Outbound)
+        .map_err(|e| Fail::E(Error::Net(format!("TLS is not available: {e}"))))
+}
+
+fn tls_wrap(
+    tcp: TcpStream,
+    domain: &str,
+    mode: &TlsMode,
+    cred: &SchannelCred,
+) -> std::result::Result<TlsStream<TcpStream>, Fail> {
+    let mut b = TlsBuilder::new();
+    b.domain(domain);
+    if *mode != TlsMode::Verify {
+        // The certificate's fingerprint is compared below instead.
+        b.accept_invalid_hostnames(true);
+        b.verify_callback(|_| Ok(()));
+    }
+    let stream = match b.connect(cred.clone(), tcp) {
         Ok(s) => s,
         Err(HandshakeError::Failure(e)) => {
             let text = format!("The TLS handshake failed: {e}");
@@ -112,17 +163,11 @@ fn tls_wrap(tcp: TcpStream, domain: &str, mode: &TlsMode) -> std::result::Result
                 _ => Fail::E(Error::Net(text)),
             });
         }
-        Err(HandshakeError::WouldBlock(_)) => {
+        Err(HandshakeError::Interrupted(_)) => {
             return Err(Fail::E(Error::Net("The server did not answer in time (TLS).".into())))
         }
     };
-    let fp = stream
-        .peer_certificate()
-        .ok()
-        .flatten()
-        .and_then(|c| c.to_der().ok())
-        .map(|der| fingerprint(&der))
-        .unwrap_or_default();
+    let fp = stream.peer_certificate().map(|c| fingerprint(c.to_der())).unwrap_or_default();
     match mode {
         TlsMode::Verify => Ok(stream),
         TlsMode::Pinned(want) if *want == fp => Ok(stream),
@@ -161,6 +206,12 @@ pub struct FtpClient {
     host: String,
     peer: IpAddr,
     tls: Option<TlsMode>,
+    /// The credential shared by the control and data connections (FTPS).
+    cred: Option<SchannelCred>,
+    /// TLS 1.3 is offered (falls back to 1.2 for this server when a data
+    /// connection fails under it).
+    tls13: bool,
+    port: u16,
     passive: bool,
     epsv: bool,
     mlsd: bool,
@@ -303,18 +354,23 @@ fn parse_pwd(text: &str) -> Option<String> {
 
 impl FtpClient {
     pub fn connect(params: &ConnectParams, trust: &Trust) -> Result<FtpClient> {
+        let tls13 = !tls12_only(params.host.trim(), params.port);
+        Self::connect_with(params, trust, tls13)
+    }
+
+    fn connect_with(params: &ConnectParams, trust: &Trust, tls13: bool) -> Result<FtpClient> {
         let secure = params.protocol != Protocol::Ftp;
         let host = params.host.trim();
         let pin = if secure { trust.tls_pin(host, params.port) } else { None };
         let mode = pin.map(TlsMode::Pinned).unwrap_or(TlsMode::Verify);
-        match Self::open(params, secure.then_some(mode.clone())) {
+        match Self::open(params, secure.then_some(mode.clone()), tls13) {
             Ok(c) => Ok(c),
             Err(Fail::E(e)) => Err(e),
-            Err(Fail::Tls(reason)) => match Self::open(params, Some(TlsMode::Probe)) {
+            Err(Fail::Tls(reason)) => match Self::open(params, Some(TlsMode::Probe), tls13) {
                 Err(Fail::Probe(fp)) => {
                     let mut req = match trust.verify(host, params.port, KeyKind::Tls, CERT_TYPE, &fp) {
                         Err(r) => r,
-                        Ok(()) => return Self::open(params, Some(TlsMode::Pinned(fp))).map_err(fail_to_error),
+                        Ok(()) => return Self::open(params, Some(TlsMode::Pinned(fp)), tls13).map_err(fail_to_error),
                     };
                     req.reason = reason;
                     Err(Error::Trust(Box::new(req)))
@@ -327,20 +383,24 @@ impl FtpClient {
                     reason: "The certificate is not the one that was accepted before.".into(),
                     ..req
                 }))),
-                Ok(()) => Self::open(params, Some(TlsMode::Pinned(fp))).map_err(fail_to_error),
+                Ok(()) => Self::open(params, Some(TlsMode::Pinned(fp)), tls13).map_err(fail_to_error),
             },
             Err(Fail::Probe(_)) => Err(Error::Net("Unexpected TLS state.".into())),
         }
     }
 
-    fn open(params: &ConnectParams, tls: Option<TlsMode>) -> std::result::Result<FtpClient, Fail> {
+    fn open(params: &ConnectParams, tls: Option<TlsMode>, tls13: bool) -> std::result::Result<FtpClient, Fail> {
         let host = params.host.trim();
         let timeout = params.timeout();
         let tcp = tcp_connect(host, params.port, timeout)?;
         let peer = tcp.peer_addr()?.ip();
         let implicit = params.protocol == Protocol::FtpsImplicit;
-        let stream = match (&tls, implicit) {
-            (Some(mode), true) => Stream::Tls(Box::new(tls_wrap(tcp, host, mode)?)),
+        let cred = match tls {
+            Some(_) => Some(tls_credential(tls13)?),
+            None => None,
+        };
+        let stream = match (&tls, &cred, implicit) {
+            (Some(mode), Some(cred), true) => Stream::Tls(Box::new(tls_wrap(tcp, host, mode, cred)?)),
             _ => Stream::Plain(tcp),
         };
         let mut ctrl = BufReader::new(stream);
@@ -351,7 +411,7 @@ impl FtpClient {
         if hello.class() != 2 {
             return Err(hello.error().into());
         }
-        if let (Some(mode), false) = (&tls, implicit) {
+        if let (Some(mode), Some(cred), false) = (&tls, &cred, implicit) {
             let r = command(&mut ctrl, "AUTH TLS")?;
             if r.class() != 2 {
                 return Err(Fail::E(Error::Remote(format!(
@@ -364,7 +424,7 @@ impl FtpClient {
                 Stream::Plain(t) => t,
                 Stream::Tls(_) => unreachable!(),
             };
-            ctrl = BufReader::new(Stream::Tls(Box::new(tls_wrap(tcp, host, mode)?)));
+            ctrl = BufReader::new(Stream::Tls(Box::new(tls_wrap(tcp, host, mode, cred)?)));
         }
         if tls.is_some() {
             command_ok(&mut ctrl, "PBSZ 0")?;
@@ -374,7 +434,10 @@ impl FtpClient {
             ctrl,
             host: host.to_string(),
             peer,
+            tls13: tls13 && tls.is_some(),
             tls,
+            cred,
+            port: params.port,
             passive: params.passive,
             epsv: true,
             mlsd: false,
@@ -482,7 +545,7 @@ impl FtpClient {
         }
         let r = command(&mut self.ctrl, cmd)?;
         if r.class() != 1 {
-            return Err(r.error());
+            return Err(self.data_reply_error(&r));
         }
         if let Some(l) = listener {
             l.set_nonblocking(true)?;
@@ -507,41 +570,90 @@ impl FtpClient {
         let tcp = tcp.expect("data connection");
         tcp.set_read_timeout(Some(self.timeout))?;
         tcp.set_write_timeout(Some(self.timeout))?;
-        match &self.tls {
-            None => Ok(Stream::Plain(tcp)),
-            Some(mode) => {
+        match (&self.tls, &self.cred) {
+            (Some(mode), Some(cred)) => {
                 // The control connection already proved which certificate is good.
                 let mode = match mode {
                     TlsMode::Probe => TlsMode::Verify,
                     m => m.clone(),
                 };
-                match tls_wrap(tcp, &self.host, &mode) {
+                match tls_wrap(tcp, &self.host, &mode, cred) {
                     Ok(s) => Ok(Stream::Tls(Box::new(s))),
                     Err(f) => Err(match fail_to_error(f) {
                         Error::Trust(_) => Error::Net("The data connection presented another certificate.".into()),
-                        e => e,
+                        e => self.tls13_failed(e),
                     }),
                 }
             }
+            _ => Ok(Stream::Plain(tcp)),
+        }
+    }
+
+    /// The error for a refused data command or transfer. A refused TLS data
+    /// connection under TLS 1.3 switches this server to TLS 1.2 and becomes
+    /// a network error, so the session reconnects and tries again.
+    fn data_reply_error(&mut self, r: &Reply) -> Error {
+        if data_tls_refused(r.code) {
+            self.tls13_failed(r.error())
+        } else {
+            r.error()
+        }
+    }
+
+    /// Under TLS 1.3: remember TLS 1.2 for this server and ask for a reconnect.
+    fn tls13_failed(&mut self, e: Error) -> Error {
+        if !self.tls13 {
+            return e;
+        }
+        self.tls13 = false;
+        remember_tls12_only(&self.host, self.port);
+        Error::Net(format!("{e} (connecting again with TLS 1.2)"))
+    }
+
+    /// Passes a transfer's result on, turning network errors under TLS 1.3
+    /// into a switch to TLS 1.2 for the next connection.
+    fn tls13_check<T>(&mut self, r: Result<T>) -> Result<T> {
+        match r {
+            Err(e @ Error::Net(_)) => Err(self.tls13_failed(e)),
+            other => other,
         }
     }
 
     /// Closes the data connection and reads the final reply.
     fn close_data(&mut self, mut data: Stream) -> Result<()> {
         if let Stream::Tls(s) = &mut data {
+            // Let SChannel process what the server sent meanwhile (TLS 1.3
+            // session tickets), so the next data connection can resume the
+            // session; then say goodbye properly.
+            if s.get_ref().set_nonblocking(true).is_ok() {
+                let mut sink = [0u8; 4096];
+                for _ in 0..64 {
+                    match s.read(&mut sink) {
+                        Ok(n) if n > 0 => continue,
+                        _ => break,
+                    }
+                }
+                let _ = s.get_ref().set_nonblocking(false);
+            }
             let _ = s.shutdown();
         }
         let _ = data.tcp().shutdown(std::net::Shutdown::Write);
+        drain(data.tcp(), self.timeout.min(Duration::from_secs(5)));
         drop(data);
         let r = read_reply(&mut self.ctrl)?;
         if r.class() == 2 {
             Ok(())
         } else {
-            Err(r.error())
+            Err(self.data_reply_error(&r))
         }
     }
 
     fn read_listing(&mut self, cmd: &str) -> Result<Vec<u8>> {
+        let r = self.read_listing_inner(cmd);
+        self.tls13_check(r)
+    }
+
+    fn read_listing_inner(&mut self, cmd: &str) -> Result<Vec<u8>> {
         let mut data = self.open_data(cmd, 0)?;
         let mut buf = Vec::new();
         data.read_to_end(&mut buf)?;
@@ -553,6 +665,28 @@ impl FtpClient {
     fn abort(&mut self) {
         let _ = send(&mut self.ctrl, "ABOR");
         let _ = self.ctrl.get_ref().tcp().shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Reads and throws away whatever the server still sends on a data connection
+/// whose sending side is closed, until the server closes it too (or `limit`).
+///
+/// With TLS 1.3 the server sends session tickets right after the handshake,
+/// which an upload never reads. Windows answers `closesocket` on a socket
+/// with unread data with a reset instead of a normal close, and servers then
+/// throw the upload away and never send their "226 complete" reply: this was
+/// the "TLS 1.3 uploads stall" problem.
+fn drain(tcp: &TcpStream, limit: Duration) {
+    let _ = tcp.set_read_timeout(Some(limit.max(Duration::from_millis(50))));
+    let deadline = Instant::now() + limit;
+    let mut sink = [0u8; 8192];
+    let mut r = tcp;
+    let mut total = 0usize;
+    while Instant::now() < deadline && total < 1 << 20 {
+        match r.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
     }
 }
 
@@ -638,6 +772,43 @@ impl Remote for FtpClient {
     }
 
     fn download(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> Result<u64> {
+        let r = self.download_inner(path, offset, out, progress);
+        self.tls13_check(r)
+    }
+
+    fn upload(&mut self, path: &str, offset: u64, input: &mut dyn Read, progress: Progress) -> Result<u64> {
+        let r = self.upload_inner(path, offset, input, progress);
+        self.tls13_check(r)
+    }
+
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<()> {
+        command_ok(&mut self.ctrl, &format!("SITE CHMOD {mode:o} {path}")).map(|_| ())
+    }
+
+    fn describe(&self) -> String {
+        match (&self.tls, self.implicit) {
+            (None, _) => "FTP, not encrypted".into(),
+            (Some(TlsMode::Pinned(_)), false) => "FTPS (explicit TLS, accepted certificate)".into(),
+            (Some(TlsMode::Pinned(_)), true) => "FTPS (implicit TLS, accepted certificate)".into(),
+            (Some(_), false) => "FTPS (explicit TLS)".into(),
+            (Some(_), true) => "FTPS (implicit TLS)".into(),
+        }
+    }
+
+    fn noop(&mut self) -> Result<()> {
+        command_ok(&mut self.ctrl, "NOOP").map(|_| ())
+    }
+
+    fn close(&mut self) {
+        let _ = command(&mut self.ctrl, "QUIT");
+        if let Stream::Tls(s) = self.ctrl.get_mut() {
+            let _ = s.shutdown();
+        }
+    }
+}
+
+impl FtpClient {
+    fn download_inner(&mut self, path: &str, offset: u64, out: &mut dyn Write, progress: Progress) -> Result<u64> {
         let mut data = self.open_data(&format!("RETR {path}"), offset)?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut done = 0u64;
@@ -663,7 +834,7 @@ impl Remote for FtpClient {
         Ok(done)
     }
 
-    fn upload(&mut self, path: &str, offset: u64, input: &mut dyn Read, progress: Progress) -> Result<u64> {
+    fn upload_inner(&mut self, path: &str, offset: u64, input: &mut dyn Read, progress: Progress) -> Result<u64> {
         let cmd = if offset > 0 { format!("APPE {path}") } else { format!("STOR {path}") };
         let mut data = self.open_data(&cmd, 0)?;
         let mut buf = vec![0u8; 64 * 1024];
@@ -693,36 +864,45 @@ impl Remote for FtpClient {
         self.close_data(data)?;
         Ok(done)
     }
-
-    fn chmod(&mut self, path: &str, mode: u32) -> Result<()> {
-        command_ok(&mut self.ctrl, &format!("SITE CHMOD {mode:o} {path}")).map(|_| ())
-    }
-
-    fn describe(&self) -> String {
-        match (&self.tls, self.implicit) {
-            (None, _) => "FTP, not encrypted".into(),
-            (Some(TlsMode::Pinned(_)), false) => "FTPS (explicit TLS, accepted certificate)".into(),
-            (Some(TlsMode::Pinned(_)), true) => "FTPS (implicit TLS, accepted certificate)".into(),
-            (Some(_), false) => "FTPS (explicit TLS)".into(),
-            (Some(_), true) => "FTPS (implicit TLS)".into(),
-        }
-    }
-
-    fn noop(&mut self) -> Result<()> {
-        command_ok(&mut self.ctrl, "NOOP").map(|_| ())
-    }
-
-    fn close(&mut self) {
-        let _ = command(&mut self.ctrl, "QUIT");
-        if let Stream::Tls(s) = self.ctrl.get_mut() {
-            let _ = s.shutdown();
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls12_fallback_is_remembered_per_server() {
+        assert!(!tls12_only("fallback.test.invalid", 2121));
+        remember_tls12_only("Fallback.TEST.invalid", 2121);
+        remember_tls12_only("fallback.test.invalid", 2121);
+        assert!(tls12_only("fallback.test.invalid", 2121));
+        assert!(!tls12_only("fallback.test.invalid", 990));
+        assert!(data_tls_refused(522) && data_tls_refused(425) && data_tls_refused(426));
+        assert!(!data_tls_refused(550) && !data_tls_refused(530));
+        // Credentials can be made with and without TLS 1.3.
+        assert!(tls_credential(true).is_ok());
+        assert!(tls_credential(false).is_ok());
+    }
+
+    #[test]
+    fn draining_a_closed_data_socket_reads_everything() {
+        // A peer that has sent bytes we never read, then closes: draining
+        // reads them all and stops at the end instead of waiting.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.write_all(&[7u8; 50_000]).unwrap();
+            let mut b = [0u8; 16];
+            let _ = s.read(&mut b);
+        });
+        let c = TcpStream::connect(addr).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let t0 = Instant::now();
+        drain(&c, Duration::from_secs(5));
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        t.join().unwrap();
+    }
 
     #[test]
     fn reply_parsers() {
