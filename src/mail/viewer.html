@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ServeForge mail</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6ea; --text: #1d2228; --muted: #66707b;
+  --faint: #98a1ab; --hover: #eef1f4; --sel: #e4f0ea; --accent: #2f8f5b; --danger: #c8443a;
+  --code: #f2f4f6;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15181b; --panel: #1c2024; --line: #2c3237; --text: #e6e9ec; --muted: #9aa4ae;
+    --faint: #6c757f; --hover: #23282d; --sel: #1f3a2c; --accent: #5cc98d; --danger: #f0776c;
+    --code: #181b1e;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.45 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text);
+  display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line);
+  background: var(--panel); }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+header .count { color: var(--muted); }
+header .grow { flex: 1; }
+input[type=search] { width: min(360px, 40vw); padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); font: inherit; }
+button { font: inherit; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent;
+  color: var(--text); cursor: pointer; }
+button:hover { background: var(--hover); }
+button.danger { color: var(--danger); }
+button:disabled { opacity: .5; cursor: default; }
+main { flex: 1; display: flex; min-height: 0; }
+#list { width: 38%; min-width: 280px; max-width: 520px; overflow-y: auto; border-right: 1px solid var(--line);
+  background: var(--panel); }
+.item { padding: 9px 14px 9px 22px; border-bottom: 1px solid var(--line); cursor: pointer; position: relative; }
+.item:hover { background: var(--hover); }
+.item.sel { background: var(--sel); }
+.item.unread::before { content: ""; position: absolute; left: 8px; top: 15px; width: 7px; height: 7px;
+  border-radius: 50%; background: var(--accent); }
+.item .row { display: flex; gap: 8px; align-items: baseline; }
+.item .from { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item.unread .from, .item.unread .subj { font-weight: 600; }
+.item .time { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.item .subj, .item .snip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.item .snip { color: var(--muted); font-size: 12.5px; }
+.item .clip { color: var(--muted); font-size: 12px; }
+#view { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.empty { margin: auto; color: var(--muted); text-align: center; padding: 24px; }
+.meta { padding: 14px 18px 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.meta h2 { margin: 0 0 6px; font-size: 18px; font-weight: 600; unicode-bidi: plaintext; word-break: break-word; }
+.meta table { border-collapse: collapse; }
+.meta td { padding: 1px 10px 1px 0; vertical-align: top; word-break: break-word; }
+.meta td:first-child { color: var(--muted); white-space: nowrap; }
+.actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.tabs { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 12px; color: var(--muted); }
+.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+.pane { flex: 1; overflow: auto; min-height: 0; }
+.pane pre { margin: 0; padding: 14px 18px; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 Consolas, monospace;
+  background: var(--code); min-height: 100%; }
+.pane .text { white-space: pre-wrap; word-break: break-word; padding: 14px 18px; unicode-bidi: plaintext; }
+iframe { border: 0; width: 100%; height: 100%; background: #fff; display: block; }
+.htmlwrap { display: flex; flex-direction: column; height: 100%; }
+.bar { padding: 6px 14px; font-size: 13px; color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; gap: 10px; }
+.headers td { padding: 3px 18px 3px 18px; vertical-align: top; word-break: break-word; font-size: 13px; }
+.headers td:first-child { color: var(--muted); white-space: nowrap; padding-right: 6px; }
+.att { display: flex; align-items: center; gap: 12px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
+.att .name { flex: 1; word-break: break-all; }
+.att .info { color: var(--muted); font-size: 12.5px; }
+a { color: var(--accent); }
+#status { color: var(--danger); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Caught mail</h1>
+  <span class="count" id="count"></span>
+  <span id="status"></span>
+  <span class="grow"></span>
+  <input type="search" id="q" placeholder="Search sender, recipient, subject" autocomplete="off">
+  <button id="delall" class="danger">Delete all</button>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="view"><div class="empty">Select a mail to read it.</div></div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let mails = [];
+let listKey = "";
+let current = null;
+let tab = "html";
+let remote = false;
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k);
+  return e;
+}
+function size(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+function when(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString())
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
+function fromName(m) {
+  const f = (m.from || m.envelope_from || "(no sender)").trim();
+  const i = f.indexOf(" <");
+  return i > 0 ? f.slice(0, i).replace(/^"|"$/g, "") : f.replace(/^<|>$/g, "");
+}
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ cache: "no-store" }, opts));
+  if (!r.ok) throw new Error(r.status + " " + r.statusText);
+  return r;
+}
+const writeHeaders = { "X-Requested-With": "ServeForge" };
+
+async function refresh() {
+  try {
+    const r = await api("/api/messages?q=" + encodeURIComponent($("q").value));
+    const data = await r.json();
+    $("status").textContent = "";
+    const key = JSON.stringify(data.messages.map((m) => [m.id, m.read]));
+    $("count").textContent = data.total + (data.total === 1 ? " mail" : " mails") + (data.unread ? ", " + data.unread + " unread" : "");
+    if (key !== listKey) {
+      listKey = key;
+      mails = data.messages;
+      renderList();
+    }
+  } catch (e) {
+    $("status").textContent = "The mail catcher does not answer.";
+  }
+}
+function renderList() {
+  const list = $("list");
+  list.replaceChildren();
+  if (!mails.length) {
+    list.append(el("div", { class: "empty" }, $("q").value ? "No mail matches the search." : "No mail yet. Mail sent to the SMTP port shows up here."));
+    return;
+  }
+  for (const m of mails) {
+    const cls = "item" + (m.read ? "" : " unread") + (current && current.summary.id === m.id ? " sel" : "");
+    list.append(el("div", { class: cls, onclick: () => { location.hash = "#/" + m.id; } },
+      el("div", { class: "row" }, el("span", { class: "from" }, fromName(m)),
+        m.has_attachments ? el("span", { class: "clip", title: "Has attachments" }, "\u{1F4CE}") : null,
+        el("span", { class: "time", title: new Date(m.received * 1000).toLocaleString() }, when(m.received))),
+      el("div", { class: "subj", dir: "auto" }, m.subject || "(no subject)"),
+      el("div", { class: "snip", dir: "auto" }, m.snippet || "")));
+  }
+}
+
+async function openMail(id) {
+  try {
+    const r = await api("/api/messages/" + encodeURIComponent(id));
+    current = await r.json();
+    remote = false;
+    tab = current.html != null ? "html" : "text";
+    renderView();
+    if (!current.summary.read) {
+      api("/api/messages/" + encodeURIComponent(id) + "/read", { method: "POST", headers: writeHeaders }).then(refresh).catch(() => {});
+    }
+    renderList();
+  } catch (e) {
+    current = null;
+    $("view").replaceChildren(el("div", { class: "empty" }, "This mail no longer exists."));
+  }
+}
+function renderView() {
+  const m = current, s = m.summary, id = encodeURIComponent(s.id);
+  const rows = [["From", s.from || s.envelope_from || "(none)"], ["To", (s.to || []).join(", ")]];
+  if (s.cc && s.cc.length) rows.push(["Cc", s.cc.join(", ")]);
+  const shown = new Set([...(s.to || []), ...(s.cc || [])].map((a) => (a.match(/<([^>]+)>/) || [, a])[1].toLowerCase()));
+  const hidden = (s.envelope_to || []).filter((a) => !shown.has(a.toLowerCase()));
+  if (hidden.length) rows.push(["Bcc", hidden.join(", ")]);
+  rows.push(["Date", new Date((s.date || s.received) * 1000).toLocaleString()]);
+  rows.push(["Size", size(s.size)]);
+  const meta = el("div", { class: "meta" },
+    el("h2", { dir: "auto" }, s.subject || "(no subject)"),
+    el("table", {}, ...rows.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { dir: "auto" }, v)))),
+    el("div", { class: "actions" },
+      el("button", { onclick: () => window.open("/api/messages/" + id + "/raw?download=1") }, "Download .eml"),
+      el("button", { class: "danger", onclick: () => del(s.id) }, "Delete")));
+  const tabs = [["html", "HTML", m.html != null], ["text", "Text", true], ["headers", "Headers", true], ["raw", "Raw", true],
+    ["att", "Attachments (" + m.attachments.length + ")", m.attachments.length > 0]];
+  const tabbar = el("div", { class: "tabs" }, ...tabs.map(([k, label, on]) => {
+    const b = el("button", { class: k === tab ? "on" : "", onclick: () => { tab = k; renderView(); } }, label);
+    b.disabled = !on;
+    return b;
+  }));
+  const pane = el("div", { class: "pane" });
+  if (tab === "html" && m.html != null) {
+    const wrap = el("div", { class: "htmlwrap" });
+    if (m.remote_content) {
+      wrap.append(el("div", { class: "bar" }, remote ? "Pictures from the internet are shown." : "Pictures from the internet are blocked.",
+        el("button", { onclick: () => { remote = !remote; renderView(); } }, remote ? "Block them" : "Load them")));
+    }
+    const frame = el("iframe", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer",
+      src: "/api/messages/" + id + "/html" + (remote ? "?remote=1" : "") });
+    wrap.append(frame);
+    pane.append(wrap);
+  } else if (tab === "text") {
+    pane.append(el("div", { class: "text", dir: "auto" }, m.text != null ? m.text : "(This mail has no plain-text version.)"));
+  } else if (tab === "headers") {
+    pane.append(el("table", { class: "headers" }, ...m.headers.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { dir: "auto" }, v)))));
+  } else if (tab === "raw") {
+    const pre = el("pre", {}, "Loading…");
+    pane.append(pre);
+    api("/api/messages/" + id + "/raw").then((r) => r.text()).then((t) => {
+      pre.textContent = t.length > 2000000 ? t.slice(0, 2000000) + "\n\n[cut: download the .eml to see everything]" : t;
+    }).catch(() => { pre.textContent = "Could not load the raw message."; });
+  } else if (tab === "att") {
+    for (const a of m.attachments) {
+      pane.append(el("div", { class: "att" },
+        el("div", { class: "name" }, a.name, el("div", { class: "info" }, a.mime + " · " + size(a.size) + (a.inline ? " · inline" : "") + (a.content_id ? " · cid:" + a.content_id : ""))),
+        el("a", { href: "/api/messages/" + id + "/attachments/" + a.index, download: a.name }, "Download")));
+    }
+  }
+  $("view").replaceChildren(meta, tabbar, pane);
+}
+async function del(id) {
+  try {
+    await api("/api/messages/" + encodeURIComponent(id), { method: "DELETE", headers: writeHeaders });
+  } catch (e) {}
+  current = null;
+  history.replaceState(null, "", "#");
+  $("view").replaceChildren(el("div", { class: "empty" }, "Mail deleted."));
+  refresh();
+}
+$("delall").addEventListener("click", async () => {
+  if (!confirm("Delete every caught mail?")) return;
+  try { await api("/api/messages", { method: "DELETE", headers: writeHeaders }); } catch (e) {}
+  current = null;
+  history.replaceState(null, "", "#");
+  $("view").replaceChildren(el("div", { class: "empty" }, "All mail deleted."));
+  refresh();
+});
+let typing;
+$("q").addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(() => { listKey = ""; refresh(); }, 200); });
+function route() {
+  const m = location.hash.match(/^#\/([A-Za-z0-9-]{1,64})$/);
+  if (m) openMail(m[1]);
+}
+window.addEventListener("hashchange", route);
+refresh().then(route);
+setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+</script>
+</body>
+</html>
