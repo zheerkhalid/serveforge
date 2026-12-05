@@ -815,6 +815,67 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A tab's browsing worker: connect, list, change, lose the server.
+    #[test]
+    fn session_against_local_server() {
+        use crate::ftp::known_hosts::KnownHosts;
+        use crate::ftp::queue::{self, TrustSource};
+        use crate::ftp::session::{Cmd, Event, Session};
+        let dir = crate::ftp::test_dir("sess");
+        std::fs::create_dir(dir.join("www")).unwrap();
+        let mut server = FtpServer::start(ServerConfig {
+            root: dir.clone(),
+            user: "tester".into(),
+            password: "Inv3nted-Pass".into(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+        })
+        .unwrap();
+        let trust = TrustSource {
+            known: Arc::new(Mutex::new(KnownHosts::in_memory())),
+            once: Arc::new(Mutex::new(None)),
+        };
+        let mut s = Session::spawn(3, params(server.addr().port(), true), trust, queue::new_shared(), Arc::new(|| {}));
+        let pending = std::cell::RefCell::new(std::collections::VecDeque::new());
+        let next = |s: &Session, want: &dyn Fn(&Event) -> bool| -> Event {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                pending.borrow_mut().extend(s.poll());
+                while let Some(e) = pending.borrow_mut().pop_front() {
+                    if want(&e) {
+                        return e;
+                    }
+                    seen.push(format!("{e:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out; saw {seen:?}");
+        };
+        s.send(Cmd::Connect { start_dir: "/www".into() });
+        assert!(matches!(next(&s, &|e| matches!(e, Event::Connected { .. })), Event::Connected { .. }));
+        match next(&s, &|e| matches!(e, Event::Listing { .. })) {
+            Event::Listing { path, entries } => assert_eq!((path.as_str(), entries.len()), ("/www", 0)),
+            _ => unreachable!(),
+        }
+        s.send(Cmd::Mkdir("/www/new".into()));
+        assert!(matches!(next(&s, &|e| matches!(e, Event::Changed(_))), Event::Changed(_)));
+        s.send(Cmd::Rename("/www/new".into(), "/www/renamed".into()));
+        next(&s, &|e| matches!(e, Event::Changed(_)));
+        assert!(dir.join("www/renamed").is_dir());
+        s.send(Cmd::Delete(vec![("/www/renamed".into(), true)]));
+        next(&s, &|e| matches!(e, Event::Changed(_)));
+        assert!(!dir.join("www/renamed").exists());
+        s.send(Cmd::List("/missing".into()));
+        assert!(matches!(next(&s, &|e| matches!(e, Event::Failed(_))), Event::Failed(_)));
+        // The server goes away: the tab reports it instead of hanging.
+        server.stop();
+        s.send(Cmd::List("/www".into()));
+        assert!(matches!(next(&s, &|e| matches!(e, Event::Disconnected(_))), Event::Disconnected(_)));
+        s.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The transfer queue and its worker, end to end, with resume.
     #[test]
     fn queue_worker_against_local_server() {
