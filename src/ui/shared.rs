@@ -29,6 +29,11 @@ pub struct Shared {
     /// The header's search box. Each view filters by it.
     pub search: String,
     pub toasts: Vec<Toast>,
+    /// Set by a page to switch pages: "logs:apache", "databases:mariadb",
+    /// "components:php", "settings:ports". The app switches the tab and puts
+    /// the part after ':' into `focus` for the target page to take.
+    pub goto: Option<String>,
+    pub focus: Option<String>,
 }
 
 impl Shared {
@@ -38,6 +43,16 @@ impl Shared {
             error,
             born: Instant::now(),
         });
+    }
+
+    /// Asks the app to show another page (see `goto`).
+    pub fn go(&mut self, target: impl Into<String>) {
+        self.goto = Some(target.into());
+    }
+
+    /// The focus left for this page by `go`, if it is for this page.
+    pub fn take_focus(&mut self) -> Option<String> {
+        self.focus.take()
     }
 
     /// Marks the settings as changed so that they get saved.

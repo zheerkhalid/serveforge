@@ -78,7 +78,7 @@ impl Controller {
         let status = if demo { super::demo::statuses(&services) } else { HashMap::new() };
         let (tx, rx) = channel();
         let shared_services = Arc::new(Mutex::new((layout, services.clone())));
-        let mut c = Controller {
+        let c = Controller {
             demo,
             app_dir,
             own_exe,

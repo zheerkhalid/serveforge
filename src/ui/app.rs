@@ -161,6 +161,8 @@ impl App {
             app_dir,
             search: String::new(),
             toasts: Vec::new(),
+            goto: None,
+            focus: None,
         };
         let mail = MailView::new(&sh);
         let ftp = FtpView::new(&sh);
@@ -806,6 +808,15 @@ impl eframe::App for App {
         }
         self.mail.dialogs(ctx, &mut self.sh);
         self.ftp.dialogs(ctx, &mut self.sh);
+        if let Some(target) = self.sh.goto.take() {
+            let (head, rest) = target.split_once(':').unwrap_or((target.as_str(), ""));
+            if let Some(tab) = Tab::from_name(head) {
+                self.tab = tab;
+                self.sh.search.clear();
+                self.sh.focus = (!rest.is_empty()).then(|| rest.to_string());
+            }
+            ctx.request_repaint();
+        }
         self.welcome_dialog(ctx);
         self.exit_dialog_ui(ctx);
         self.about_dialog(ctx);
