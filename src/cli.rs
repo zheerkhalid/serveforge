@@ -19,6 +19,9 @@ pub const USAGE: &str = "ServeForge: a local web development stack for Windows
   ServeForge.exe reload                  reload the web server configuration
   ServeForge.exe status [--json]         services, versions, ports and PIDs
   ServeForge.exe sites                   the sites and their addresses
+  ServeForge.exe new <name> [--type php|static|laravel|wordpress|symfony|codeigniter|node]
+        [--php 8.3] [--https|--http] [--apache|--nginx]
+                                         create a site (Composer, WordPress, database...)
   ServeForge.exe config                  write the configuration files again
   ServeForge.exe components              what can be installed, and what is
   ServeForge.exe install <id> [version] [--from <file>]
@@ -61,6 +64,7 @@ pub enum Command {
     Db(Vec<String>),
     /// `site <name> [php <ver>|default] [server apache|nginx|default] [https on|off]`
     Site(Vec<String>),
+    New { name: String, kind: String, php: String, https: Option<bool>, server: Option<settings::WebServer> },
     Selftest,
     /// Used by the uninstaller: removes the "start when I sign in" entry if it is ours.
     RemoveLoginEntry,
@@ -96,6 +100,42 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "reload" => Command::Reload,
         "status" => Command::Status { json: rest.iter().any(|a| a == "--json") },
         "sites" => Command::Sites,
+        "new" => {
+            need(1)?;
+            let (mut kind, mut php, mut https, mut server) = ("php".to_string(), String::new(), None, None);
+            let mut i = 1;
+            while i < rest.len() {
+                let value = || rest.get(i + 1).cloned().ok_or(format!("{} needs a value.", rest[i]));
+                match rest[i].as_str() {
+                    "--type" => {
+                        kind = value()?;
+                        i += 2;
+                    }
+                    "--php" => {
+                        php = value()?;
+                        i += 2;
+                    }
+                    "--https" => {
+                        https = Some(true);
+                        i += 1;
+                    }
+                    "--http" => {
+                        https = Some(false);
+                        i += 1;
+                    }
+                    "--apache" => {
+                        server = Some(settings::WebServer::Apache);
+                        i += 1;
+                    }
+                    "--nginx" => {
+                        server = Some(settings::WebServer::Nginx);
+                        i += 1;
+                    }
+                    o => return Err(format!("Unknown option {o}.\n\n{USAGE}")),
+                }
+            }
+            Command::New { name: rest[0].clone(), kind, php, https, server }
+        }
         "site" => {
             need(1)?;
             Command::Site(rest)
@@ -367,6 +407,35 @@ fn run_inner(c: Command) -> Result<i32, String> {
             Ok(if rep.errors.is_empty() { 0 } else { 1 })
         }
         Command::Site(args) => site_command(&args),
+        Command::New { name, kind, php, https, server } => {
+            let e = env();
+            e.layout.ensure().map_err(|err| err.to_string())?;
+            let kind = crate::scaffold::Kind::from_id(&kind)
+                .ok_or_else(|| format!("Unknown type {kind}. Use php, static, laravel, wordpress, symfony, codeigniter or node."))?;
+            let opts = crate::scaffold::Options {
+                php,
+                server: server.filter(|s| *s != e.settings.web_server),
+                https: https.unwrap_or(e.settings.https_default),
+            };
+            let site = crate::scaffold::create(&e.layout, &e.settings, &name, kind, &opts, |line| println!("  {line}"))?;
+            let plan = Plan::build(&e.layout, &e.settings);
+            let secrets = Secrets::load(&e.layout, &e.settings);
+            for err in stack::write_configs(&plan, &secrets).errors {
+                eprintln!("{err}");
+            }
+            let ctx = Ctx { plan: &plan, secrets: &secrets, own_exe: own_exe() };
+            for s in services::services(&plan, &ctx.own_exe).iter().filter(|s| matches!(s.kind, services::Kind::Web { .. })) {
+                if services::state(&e.layout, &s.id).is_running() {
+                    if let Err(err) = services::reload(&ctx, s) {
+                        eprintln!("{err}");
+                    }
+                }
+            }
+            let p = &e.settings.ports;
+            println!("{} is ready: {}", site.name, site.url(e.settings.domain_mode, p.http, p.https));
+            println!("Folder: {}", site.folder.display());
+            Ok(0)
+        }
         Command::Sites => {
             let e = env();
             let plan = Plan::build(&e.layout, &e.settings);

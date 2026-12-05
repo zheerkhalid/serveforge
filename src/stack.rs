@@ -768,6 +768,17 @@ pub fn php_ini(plan: &Plan, pool: &PhpPool, opts: &PhpOptions, base: &str) -> St
     if pool.dir.join("ext").join("php_opcache.dll").exists() {
         set("zend_extension", "opcache".into());
     }
+    // On Windows a php-cgi worker may fail to map OPcache's shared memory at the
+    // same address ("Opcode handlers are unusable due to ASLR"); the file cache
+    // with fallback lets it start anyway.
+    let cache = layout.tmp().join("opcache").join(&pool.version);
+    let _ = std::fs::create_dir_all(&cache);
+    if !opts.ini.contains_key("opcache.file_cache") {
+        set("opcache.file_cache", format!("\"{}\"", fwd(&cache)));
+    }
+    if !opts.ini.contains_key("opcache.file_cache_fallback") {
+        set("opcache.file_cache_fallback", "1".into());
+    }
     for name in &available {
         let on = opts
             .extensions
