@@ -304,6 +304,25 @@ pub fn attach_console() {
 // Processes
 // --------------------------------------------------------------------------------------
 
+/// Long-running services must not inherit ServeForge's own console or pipe
+/// handles: a pipe would stay open until the service ends (a piped
+/// `ServeForge.exe start | more` would never finish).
+pub fn stop_std_handle_inheritance() {
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, HANDLE_FLAGS};
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            if let Ok(h) = GetStdHandle(which) {
+                if !h.is_invalid() && !h.0.is_null() {
+                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+                }
+            }
+        }
+    }
+}
+
 struct OwnedHandle(HANDLE);
 impl Drop for OwnedHandle {
     fn drop(&mut self) {

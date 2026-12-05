@@ -366,6 +366,7 @@ fn spawn(
         c.creation_flags(flags);
         c.spawn().map_err(|e| format!("Could not start {}: {e}", exe.display()))
     };
+    sys::stop_std_handle_inheritance();
     let child = run(true).or_else(|_| run(false))?;
     Ok(child.id())
 }
@@ -377,32 +378,24 @@ fn path_with(dir: &Path) -> String {
 
 /// Runs a helper program to the end and returns its output (stdout + stderr).
 pub fn run_tool(exe: &Path, args: &[String], cwd: &Path, env: &[(String, String)], timeout: Duration) -> Result<(bool, String), String> {
+    // Output goes to a file, not a pipe: tools such as pg_ctl start servers that
+    // inherit their output handles, and a pipe would then never reach its end.
+    let out_file = std::env::temp_dir().join(format!("serveforge-tool-{}-{}.txt", std::process::id(), sys::random_token(8)));
+    let f = std::fs::File::create(&out_file).map_err(|e| format!("Could not create a temporary file: {e}"))?;
+    let f2 = f.try_clone().map_err(|e| e.to_string())?;
     let mut c = sys::hidden_command(exe);
-    c.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(f).stderr(f2);
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.spawn().map_err(|e| format!("Could not run {}: {e}", exe.display()))?;
-    let mut so = child.stdout.take();
-    let mut se = child.stderr.take();
-    let t1 = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = so.as_mut() {
-            let _ = o.read_to_string(&mut s);
+    sys::stop_std_handle_inheritance();
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_file);
+            return Err(format!("Could not run {}: {e}", exe.display()));
         }
-        s
-    });
-    let t2 = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = se.as_mut() {
-            let _ = o.read_to_string(&mut s);
-        }
-        s
-    });
+    };
     let start = Instant::now();
     let status = loop {
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
@@ -410,11 +403,18 @@ pub fn run_tool(exe: &Path, args: &[String], cwd: &Path, env: &[(String, String)
         }
         if start.elapsed() > timeout {
             let _ = child.kill();
+            let _ = std::fs::remove_file(&out_file);
             return Err(format!("{} did not finish in time.", exe.display()));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = format!("{}{}", t1.join().unwrap_or_default(), t2.join().unwrap_or_default());
+    let mut out = String::new();
+    if let Ok(mut f) = std::fs::File::open(&out_file) {
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        out = String::from_utf8_lossy(&buf).to_string();
+    }
+    let _ = std::fs::remove_file(&out_file);
     Ok((status.success(), out))
 }
 
@@ -427,6 +427,17 @@ fn check_ports(layout: &Layout, svc: &Service) -> Result<(), StartError> {
         // Our own earlier instance of this service is fine (adopted, not started twice).
         if let Some(rec) = load_record(layout, &svc.id) {
             if rec.pids.contains(&pid) || is_ours(pid, &rec.exe) {
+                continue;
+            }
+        }
+        // A leftover of the stack's own programs (not any other program): end it.
+        if stack_owner(layout, port) == Some(pid) && pid != std::process::id() {
+            sys::terminate_tree(pid);
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(5) && !sys::port_free(port) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if sys::port_free(port) {
                 continue;
             }
         }
@@ -716,8 +727,30 @@ pub fn stop(ctx: &Ctx, svc: &Service) -> Result<(), String> {
             sys::terminate_tree(*p);
         }
     }
+    // Ending a process is asynchronous: wait until the ports are really free.
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(8)
+        && (ours.iter().any(|p| sys::process_alive(*p)) || svc.ports.iter().any(|p| port_open(*p) && owned_by_stack(layout, *p)))
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     clear_record(layout, &svc.id);
     Ok(())
+}
+
+/// Is the program listening on this port one of the stack's own binaries
+/// (`<root>\bin\...`)? Such a process was started by ServeForge earlier and
+/// lost its record (for example after a crash of ServeForge itself).
+fn owned_by_stack(layout: &Layout, port: u16) -> bool {
+    stack_owner(layout, port).is_some()
+}
+
+fn stack_owner(layout: &Layout, port: u16) -> Option<u32> {
+    let (pid, _) = sys::port_owner(port)?;
+    let path = sys::process_path(pid)?;
+    let bin = layout.bin();
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    lower(&path).starts_with(&lower(&bin)).then_some(pid)
 }
 
 /// Reloads the configuration without dropping connections (web servers only).

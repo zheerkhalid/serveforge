@@ -1,17 +1,469 @@
 {
   "schema": 1,
-  "revision": "2026-12-01",
+  "revision": "2026-12-05",
   "components": [
     {
-      "id": "php", "name": "PHP", "kind": "php",
-      "description": "Placeholder until the real catalog is generated.",
-      "homepage": "https://www.php.net", "license": "PHP-3.01", "license_url": "https://www.php.net/license/3_01.txt",
-      "versions": [ { "version": "8.3.0", "url": "https://windows.php.net/downloads/releases/placeholder.zip", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" } ]
+      "id": "apache",
+      "name": "Apache HTTP Server",
+      "kind": "web",
+      "description": "The Apache web server, the most widely used server for PHP sites.",
+      "homepage": "https://httpd.apache.org",
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "license_note": "Windows build by Apache Lounge, the build the Apache HTTP Server project points to for Windows.",
+      "versions": [
+        {
+          "version": "2.4.71",
+          "url": "https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.71-261112-Win64-VS18.zip",
+          "sha256": "44961a929dff16b767b3adbcea55760a942a00239b2891dc55806be34029e1fc",
+          "size": 14518924,
+          "strip": "Apache24",
+          "hash_source": "published",
+          "notes": "Apache Lounge build 2.4.71-261112, Win64, VS18. Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64).",
+          "recommended": true
+        }
+      ]
     },
     {
-      "id": "apache", "name": "Apache HTTP Server", "kind": "web",
-      "homepage": "https://httpd.apache.org", "license": "Apache-2.0", "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
-      "versions": [ { "version": "2.4.0", "url": "https://www.apachelounge.com/placeholder.zip", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" } ]
+      "id": "nginx",
+      "name": "nginx",
+      "kind": "web",
+      "description": "A fast, light web server and reverse proxy.",
+      "homepage": "https://nginx.org",
+      "license": "BSD-2-Clause",
+      "license_url": "https://nginx.org/LICENSE",
+      "versions": [
+        {
+          "version": "1.30.8",
+          "url": "https://nginx.org/download/nginx-1.30.8.zip",
+          "sha256": "ccd0c03ff665d4534e6595e455624ededc9eeb11a81a6a128920fcc928be1151",
+          "size": 2775867,
+          "hash_source": "computed",
+          "notes": "Stable branch.",
+          "recommended": true
+        },
+        {
+          "version": "1.31.10",
+          "url": "https://nginx.org/download/nginx-1.31.10.zip",
+          "sha256": "f1ce5ab677b51bff3f40be1a696b7aa8c959897d8148ed824faee8f0a3a3a22a",
+          "size": 2797066,
+          "hash_source": "computed",
+          "notes": "Mainline branch (newest features)."
+        }
+      ]
+    },
+    {
+      "id": "php",
+      "name": "PHP",
+      "kind": "php",
+      "description": "The PHP language, Non Thread Safe build for use with FastCGI (php-cgi).",
+      "homepage": "https://www.php.net",
+      "license": "BSD-3-Clause",
+      "license_url": "https://www.php.net/license/",
+      "license_note": "PHP is now licensed under the PHP License v4, which is the Modified BSD License (BSD-3-Clause). Older releases were published under the PHP License 3.01 and may be used under v4 at your option. Windows builds from windows.php.net.",
+      "versions": [
+        {
+          "version": "8.6.0",
+          "url": "https://windows.php.net/downloads/releases/php-8.6.0-nts-Win32-vs18-x64.zip",
+          "sha256": "d4783fffe1f4ab072600daff1622a7a2df936957a787a338c59e3dbd4d846d98",
+          "size": 39660643,
+          "hash_source": "published",
+          "notes": "Newest branch, first release. Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64), version 14.5 or later (VS18 build)."
+        },
+        {
+          "version": "8.5.13",
+          "url": "https://windows.php.net/downloads/releases/php-8.5.13-nts-Win32-vs17-x64.zip",
+          "sha256": "4ae6c72bc0ca4f6b8f3e9b107874bae0135699f3aabe6c26a1f6103d040eea97",
+          "size": 36399949,
+          "hash_source": "published",
+          "notes": "Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64)."
+        },
+        {
+          "version": "8.4.28",
+          "url": "https://windows.php.net/downloads/releases/php-8.4.28-nts-Win32-vs17-x64.zip",
+          "sha256": "c1f9280588b7b6ad7b518969022f0b0175f106fab9d0639ad0e4ce7cd47ac1ed",
+          "size": 35384096,
+          "hash_source": "published",
+          "notes": "Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64).",
+          "recommended": true
+        },
+        {
+          "version": "8.3.37",
+          "url": "https://windows.php.net/downloads/releases/php-8.3.37-nts-Win32-vs16-x64.zip",
+          "sha256": "38808a798485e1c0938dfcce7e942131415fc6c7834f83a5a85a4c4edb5539d6",
+          "size": 34185054,
+          "hash_source": "published",
+          "notes": "Security fixes only. Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64)."
+        },
+        {
+          "version": "8.2.36",
+          "url": "https://windows.php.net/downloads/releases/php-8.2.36-nts-Win32-vs16-x64.zip",
+          "sha256": "0b541b7e9db3c55b9324f3f1f30f084a340657d1b57ca4f7a3acaca6b2e8a799",
+          "size": 33785611,
+          "hash_source": "published",
+          "notes": "Security fixes only, end of life on 31 December 2026. Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64)."
+        },
+        {
+          "version": "7.4.33",
+          "url": "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip",
+          "sha256": "14ae3250d4447c8ccfc4c45a70d90adfbcd61e728d85f0be56a7ddf8f9c8aace",
+          "size": 26132214,
+          "hash_source": "published",
+          "notes": "End of life since November 2022: for legacy projects only, no security fixes. Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64)."
+        }
+      ]
+    },
+    {
+      "id": "xdebug",
+      "name": "Xdebug",
+      "kind": "php",
+      "description": "A PHP extension for step debugging, profiling and better error output.",
+      "homepage": "https://xdebug.org",
+      "license": "Xdebug-1.03",
+      "license_url": "https://xdebug.org/license",
+      "license_note": "No Xdebug build for PHP 8.6 has been published yet.",
+      "versions": [
+        {
+          "version": "3.5.3-php8.5",
+          "url": "https://xdebug.org/files/php_xdebug-3.5.3-8.5-nts-vs17-x86_64.dll",
+          "sha256": "0a0d52bf276dad7e5f90ac30a5110b3119d291b20c118be0cb7f5752064f1811",
+          "size": 331776,
+          "format": "file",
+          "file_name": "php_xdebug.dll",
+          "hash_source": "published",
+          "notes": "For PHP 8.5 NTS x64 only."
+        },
+        {
+          "version": "3.5.3-php8.4",
+          "url": "https://xdebug.org/files/php_xdebug-3.5.3-8.4-nts-vs17-x86_64.dll",
+          "sha256": "a94d4fcfe4086a300b2decaf7c04e59f4981aa5e56992d48b55c5e49dfd9b9ee",
+          "size": 331776,
+          "format": "file",
+          "file_name": "php_xdebug.dll",
+          "hash_source": "published",
+          "notes": "For PHP 8.4 NTS x64 only.",
+          "recommended": true
+        },
+        {
+          "version": "3.5.3-php8.3",
+          "url": "https://xdebug.org/files/php_xdebug-3.5.3-8.3-nts-vs16-x86_64.dll",
+          "sha256": "4c80487592484c36d21a7006a53738dfc07884fc6867720ddc5c11559371cdce",
+          "size": 330240,
+          "format": "file",
+          "file_name": "php_xdebug.dll",
+          "hash_source": "published",
+          "notes": "For PHP 8.3 NTS x64 only."
+        },
+        {
+          "version": "3.5.3-php8.2",
+          "url": "https://xdebug.org/files/php_xdebug-3.5.3-8.2-nts-vs16-x86_64.dll",
+          "sha256": "b449eda7eeefc80c651fac334582c5f0877cd72cfe55fc1c5f0f98bf6a4edb94",
+          "size": 330240,
+          "format": "file",
+          "file_name": "php_xdebug.dll",
+          "hash_source": "published",
+          "notes": "For PHP 8.2 NTS x64 only."
+        },
+        {
+          "version": "3.1.6-php7.4",
+          "url": "https://xdebug.org/files/php_xdebug-3.1.6-7.4-vc15-nts-x86_64.dll",
+          "sha256": "704a27985094e71803ab5dd2e75099d860d9fdb1de623013f567219c3d780721",
+          "size": 283648,
+          "format": "file",
+          "file_name": "php_xdebug.dll",
+          "hash_source": "published",
+          "notes": "For PHP 7.4 NTS x64 only."
+        }
+      ]
+    },
+    {
+      "id": "mariadb",
+      "name": "MariaDB Server",
+      "kind": "database",
+      "description": "A MySQL-compatible database server developed by the MariaDB Foundation.",
+      "homepage": "https://mariadb.org",
+      "license": "GPL-2.0-only",
+      "license_url": "https://mariadb.com/kb/en/mariadb-license/",
+      "versions": [
+        {
+          "version": "12.3.4",
+          "url": "https://archive.mariadb.org/mariadb-12.3.4/winx64-packages/mariadb-12.3.4-winx64.zip",
+          "sha256": "178020ae8ff7d0caf77b5a3ad7e33e574e13001352d31b02503f97224e4b1f77",
+          "size": 106623921,
+          "hash_source": "published",
+          "notes": "12.3 long-term support series, supported until June 2029."
+        },
+        {
+          "version": "11.8.10",
+          "url": "https://archive.mariadb.org/mariadb-11.8.10/winx64-packages/mariadb-11.8.10-winx64.zip",
+          "sha256": "05d04b46763ea3dc9111bfc82dc061e0a158c682a73d31ba34b13f2653c88d17",
+          "size": 99027722,
+          "hash_source": "published",
+          "notes": "11.8 long-term support series, supported until June 2028.",
+          "recommended": true
+        },
+        {
+          "version": "11.4.14",
+          "url": "https://archive.mariadb.org/mariadb-11.4.14/winx64-packages/mariadb-11.4.14-winx64.zip",
+          "sha256": "9d9b410eb7b65f6616f29d933d76ee90cf7af4ba179a2d437e0f09f5bf6650df",
+          "size": 97165882,
+          "hash_source": "published",
+          "notes": "11.4 long-term support series, supported until May 2029."
+        },
+        {
+          "version": "10.11.20",
+          "url": "https://archive.mariadb.org/mariadb-10.11.20/winx64-packages/mariadb-10.11.20-winx64.zip",
+          "sha256": "aad30008fd9ce30c12366edc6414920d8596e69d7db94de50c63642a6e2982c3",
+          "size": 94138206,
+          "hash_source": "published",
+          "notes": "10.11 long-term support series, supported until February 2028."
+        }
+      ]
+    },
+    {
+      "id": "mysql",
+      "name": "MySQL Community Server",
+      "kind": "database",
+      "description": "Oracle's MySQL database server, Community Edition.",
+      "homepage": "https://www.mysql.com",
+      "license": "GPL-2.0-only",
+      "license_url": "https://www.mysql.com/about/legal/licensing/foss-exception/",
+      "license_note": "GPL-2.0 with the Universal FOSS Exception.",
+      "versions": [
+        {
+          "version": "8.4.13.1",
+          "url": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-winx64.zip",
+          "sha256": "b96b13299bd0e74deaf543ae77d7aea5dac57bfae24ae30902d8899912a43382",
+          "size": 281355352,
+          "hash_source": "computed",
+          "notes": "8.4 long-term support series. MD5 checked against dev.mysql.com. Needs the Microsoft Visual C++ 2017-2026 Redistributable (x64).",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "postgresql",
+      "name": "PostgreSQL",
+      "kind": "database",
+      "description": "An advanced open-source relational database server.",
+      "homepage": "https://www.postgresql.org",
+      "license": "PostgreSQL",
+      "license_url": "https://www.postgresql.org/about/licence/",
+      "license_note": "Windows binaries built by EDB, the provider the PostgreSQL project links to.",
+      "versions": [
+        {
+          "version": "19.0",
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip",
+          "sha256": "07acccb9605c7a2debb32b3e4067334a8b5d34247f1e0028da29c20cb3c0fa42",
+          "size": 68530453,
+          "strip": "pgsql",
+          "hash_source": "published",
+          "notes": "EDB binaries build 19.0-3. First release of the 19 series."
+        },
+        {
+          "version": "18.7",
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-18.7-3-windows-x64-binaries.zip",
+          "sha256": "94467cc84fef454fd38706fe22596065bf3deab6e45e3514e8aeae5111db6523",
+          "size": 389502595,
+          "strip": "pgsql",
+          "hash_source": "published",
+          "notes": "EDB binaries build 18.7-3.",
+          "recommended": true
+        },
+        {
+          "version": "17.12",
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-17.12-3-windows-x64-binaries.zip",
+          "sha256": "6ae2465747d38647b156ad2465b16a3e463e88e4b22bd8e154333144c7b04ef4",
+          "size": 386250119,
+          "strip": "pgsql",
+          "hash_source": "published",
+          "notes": "EDB binaries build 17.12-3."
+        },
+        {
+          "version": "16.16",
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-16.16-3-windows-x64-binaries.zip",
+          "sha256": "aef2668e9caf7cb7106335b57b098cb400afe9796912a28f9404de0f5d075ac1",
+          "size": 378063326,
+          "strip": "pgsql",
+          "hash_source": "published",
+          "notes": "EDB binaries build 16.16-3."
+        }
+      ]
+    },
+    {
+      "id": "phpmyadmin",
+      "name": "phpMyAdmin",
+      "kind": "app",
+      "description": "A web interface for managing MySQL and MariaDB databases.",
+      "homepage": "https://www.phpmyadmin.net",
+      "license": "GPL-2.0-only",
+      "license_url": "https://www.phpmyadmin.net/license/",
+      "versions": [
+        {
+          "version": "5.2.3",
+          "url": "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip",
+          "sha256": "2d2e13c735366d318425c78e4ee2cc8fc648d77faba3ddea2cd516e43885733f",
+          "size": 16431330,
+          "hash_source": "published",
+          "notes": "All languages.",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "adminer",
+      "name": "Adminer",
+      "kind": "app",
+      "description": "A database manager in a single PHP file, for MySQL, MariaDB, PostgreSQL and more.",
+      "homepage": "https://www.adminer.org",
+      "license": "Apache-2.0 OR GPL-2.0-only",
+      "license_url": "https://www.adminer.org/en/#license",
+      "license_note": "Dual licensed: Apache License 2.0 or GPL 2.",
+      "versions": [
+        {
+          "version": "6.3.2",
+          "url": "https://github.com/vrana/adminer/releases/download/v6.3.2/adminer-6.3.2.php",
+          "sha256": "ce483970a327d069b1e07e979b1e5fe201f5ba831a6f133b16edb8e404fc8ee3",
+          "size": 588974,
+          "format": "file",
+          "file_name": "adminer.php",
+          "hash_source": "computed",
+          "notes": "All drivers, all languages.",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "redis",
+      "name": "Redis for Windows",
+      "kind": "cache",
+      "description": "An in-memory key-value store, used as a cache and session store.",
+      "homepage": "https://github.com/tporadowski/redis",
+      "license": "BSD-3-Clause",
+      "license_url": "https://github.com/tporadowski/redis/blob/win-5.0/COPYING",
+      "license_note": "Unofficial Windows port of Redis 5; for newer Redis on Windows use WSL or Memurai.",
+      "versions": [
+        {
+          "version": "5.0.14.1",
+          "url": "https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip",
+          "sha256": "018ea18a35876383cbb5f4cd0258adfc87747cf9d619bce1cf73a2e36f720ccf",
+          "size": 12617669,
+          "hash_source": "computed",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "node",
+      "name": "Node.js",
+      "kind": "runtime",
+      "description": "The JavaScript runtime, with npm, for front-end build tools.",
+      "homepage": "https://nodejs.org",
+      "license": "MIT",
+      "license_url": "https://github.com/nodejs/node/blob/main/LICENSE",
+      "versions": [
+        {
+          "version": "26.14.0",
+          "url": "https://nodejs.org/dist/v26.14.0/node-v26.14.0-win-x64.zip",
+          "sha256": "3a86e25cddbf8d669289f91130c59ba6b0d4a0f4726a5a1d85f26ea50806920c",
+          "size": 41097160,
+          "hash_source": "published",
+          "notes": "Active LTS (26 'Lithium').",
+          "recommended": true
+        },
+        {
+          "version": "24.23.0",
+          "url": "https://nodejs.org/dist/v24.23.0/node-v24.23.0-win-x64.zip",
+          "sha256": "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
+          "size": 37837704,
+          "hash_source": "published",
+          "notes": "Maintenance LTS (24 'Krypton')."
+        }
+      ]
+    },
+    {
+      "id": "composer",
+      "name": "Composer",
+      "kind": "tool",
+      "description": "The dependency manager for PHP.",
+      "homepage": "https://getcomposer.org",
+      "license": "MIT",
+      "license_url": "https://github.com/composer/composer/blob/main/LICENSE",
+      "versions": [
+        {
+          "version": "2.11.3",
+          "url": "https://getcomposer.org/download/2.11.3/composer.phar",
+          "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec",
+          "size": 3820169,
+          "format": "file",
+          "file_name": "composer.phar",
+          "hash_source": "published",
+          "notes": "Needs PHP 7.2.5 or later.",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "wp-cli",
+      "name": "WP-CLI",
+      "kind": "tool",
+      "description": "The command-line tool for managing WordPress sites.",
+      "homepage": "https://wp-cli.org",
+      "license": "MIT",
+      "license_url": "https://github.com/wp-cli/wp-cli/blob/main/LICENSE",
+      "versions": [
+        {
+          "version": "3.0.1",
+          "url": "https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar",
+          "sha256": "9fa301a5a49818abc77f5a0c70656978487cefc53150c1abc3ac2562d733a161",
+          "size": 5828830,
+          "format": "file",
+          "file_name": "wp-cli.phar",
+          "hash_source": "published",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "cacert",
+      "name": "CA certificates (Mozilla)",
+      "kind": "data",
+      "description": "Mozilla's trusted root certificates as a PEM bundle, for PHP's curl and openssl.",
+      "homepage": "https://curl.se/docs/caextract.html",
+      "license": "MPL-2.0",
+      "license_url": "https://www.mozilla.org/en-US/MPL/2.0/",
+      "license_note": "Extracted from Mozilla's certificate store by the curl project.",
+      "versions": [
+        {
+          "version": "2026-12-03",
+          "url": "https://curl.se/ca/cacert-2026-12-03.pem",
+          "sha256": "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12",
+          "size": 189475,
+          "format": "file",
+          "file_name": "cacert.pem",
+          "hash_source": "published",
+          "recommended": true
+        }
+      ]
+    },
+    {
+      "id": "mailpit",
+      "name": "Mailpit",
+      "kind": "tool",
+      "description": "A local mail catcher: an SMTP server with a web interface for testing outgoing email.",
+      "homepage": "https://mailpit.axllent.org",
+      "license": "MIT",
+      "license_url": "https://github.com/axllent/mailpit/blob/develop/LICENSE",
+      "versions": [
+        {
+          "version": "1.34.1",
+          "url": "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip",
+          "sha256": "6a562cb4d37d5806fa024e0614de7513e0b132934d47bd9b249bed1ff31eced3",
+          "size": 11348991,
+          "hash_source": "computed",
+          "recommended": true
+        }
+      ]
     }
   ]
 }
