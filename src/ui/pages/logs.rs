@@ -594,7 +594,7 @@ fn list_logs(logs: &Path) -> Vec<LogFile> {
             });
         }
     }
-    out.sort_by(|a, b| (a.group == Group::Sites, a.name.to_lowercase()).cmp(&(b.group == Group::Sites, b.name.to_lowercase())));
+    out.sort_by_key(|a| (a.group == Group::Sites, a.name.to_lowercase()));
     out
 }
 
@@ -807,7 +807,7 @@ fn thousands(n: usize) -> String {
     let d = n.to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {
-        if i > 0 && (d.len() - i) % 3 == 0 {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

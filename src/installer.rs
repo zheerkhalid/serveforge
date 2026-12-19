@@ -238,7 +238,7 @@ pub fn unzip(archive: &Path, target: &Path, strip: Option<&str>, job: &Job) -> R
     let f = std::fs::File::open(archive).map_err(|e| format!("Could not open the archive: {e}"))?;
     let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("The archive is damaged: {e}"))?;
     let names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.by_index_raw(i).ok().map(|e| e.name().to_string()))
+        .filter_map(|i| zip.by_index_raw(i).ok().and_then(|e| e.name().ok().map(|n| n.into_owned())))
         .collect();
     let prefix = strip_prefix(&names, strip);
     let total = zip.len() as u64;
@@ -252,7 +252,7 @@ pub fn unzip(archive: &Path, target: &Path, strip: Option<&str>, job: &Job) -> R
             return Err("Cancelled.".into());
         }
         let mut entry = zip.by_index(i).map_err(|e| format!("The archive is damaged: {e}"))?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name().map_err(|e| format!("The archive is damaged: {e}"))?.replace('\\', "/");
         let rel = match &prefix {
             Some(pre) => match name.strip_prefix(&format!("{pre}/")) {
                 Some(rest) => rest.to_string(),

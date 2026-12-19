@@ -433,7 +433,7 @@ impl ComponentsPage {
                 },
                 |ui| {
                     if !c.homepage.is_empty() {
-                        kit::link(ui, sh, &format!("{} Homepage", Icon::LINK.glyph()).trim().to_string(), &c.homepage);
+                        kit::link(ui, sh, format!("{} Homepage", Icon::LINK.glyph()).trim(), &c.homepage);
                     }
                 },
             );

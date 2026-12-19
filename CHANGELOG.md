@@ -3,6 +3,17 @@
 All notable changes to ServeForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-19
+
+### Security
+
+- Updated dependencies: security fixes. `zip` 2 → 9 (six advisories about extracting archives), `ed25519-dalek` 2 → 3 with `curve25519-dalek` 5.1 (RUSTSEC-2026-0620), and `serde_json` (three advisories). Yanked versions of `serde`, `serde_derive`, `serde_core` and `owned_ttf_parser` are replaced.
+
+### Changed
+
+- Needs Rust 1.89 or newer to build (for `zip` 9).
+- The release build uses `--locked`, so the published files always match `Cargo.lock`.
+
 ## [1.1.0] - 2026-12-06
 
 A review release: security hardening, safer shutdowns, non-ASCII folders, and fixes for several known limits.

@@ -492,7 +492,7 @@ impl SettingsPage {
                         .iter()
                         .filter(|(_, top)| *top <= 60.0)
                         .map(|(s, _)| *s)
-                        .last()
+                        .next_back()
                         .unwrap_or(Section::General);
                 }
             }
@@ -1285,11 +1285,9 @@ impl SettingsPage {
         if !draft.is_empty() && !draft.starts_with("https://") {
             ui.label(RichText::new("Use an https:// address, so that the list cannot be changed on the way.").size(12.5).color(p.warn));
         }
-        if commit && draft != sh.settings.catalog_url {
-            if draft.is_empty() || draft.starts_with("https://") {
-                sh.settings.catalog_url = if draft.is_empty() { default.clone() } else { draft };
-                self.catalog_draft = sh.settings.catalog_url.clone();
-            }
+        if commit && draft != sh.settings.catalog_url && (draft.is_empty() || draft.starts_with("https://")) {
+            sh.settings.catalog_url = if draft.is_empty() { default.clone() } else { draft };
+            self.catalog_draft = sh.settings.catalog_url.clone();
         }
         if reset {
             sh.settings.catalog_url = default.clone();
@@ -1722,7 +1720,7 @@ fn thousands(n: usize) -> String {
     let d = n.to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {
-        if i > 0 && (d.len() - i) % 3 == 0 {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

@@ -161,7 +161,7 @@ pub fn read_preview(path: &Path) -> Result<Preview, String> {
     let mut entries = Vec::new();
     for i in 0..zip.len() {
         let Ok(e) = zip.by_index_raw(i) else { continue };
-        let name = e.name().to_string();
+        let Ok(name) = e.name().map(|n| n.into_owned()) else { continue };
         if name == "manifest.json" || e.is_dir() {
             continue;
         }
@@ -199,7 +199,7 @@ pub fn restore(app_dir: &Path, path: &Path) -> Result<usize, String> {
     }
     let settings = Settings::load(app_dir);
     let layout = Layout::from_settings(&settings, app_dir);
-    let names: Vec<String> = zip.file_names().map(|n| n.to_string()).collect();
+    let names: Vec<String> = zip.file_names().filter_map(|n| n.ok().map(|n| n.into_owned())).collect();
     for name in names {
         if name == "serveforge.json" || name == "manifest.json" {
             continue;

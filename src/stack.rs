@@ -337,10 +337,9 @@ pub fn apache_main(plan: &Plan, as_secondary: bool) -> Option<String> {
     let bind = plan.bind();
     let ports = &plan.settings.ports;
     let mut listen = String::new();
-    let vhost_addrs;
-    if as_secondary {
+    let vhost_addrs = if as_secondary {
         listen += &format!("Listen 127.0.0.1:{}\n", ports.http_internal);
-        vhost_addrs = format!("127.0.0.1:{}", ports.http_internal);
+        format!("127.0.0.1:{}", ports.http_internal)
     } else {
         listen += &format!("Listen {bind}:{}\n", ports.http);
         if bind == "127.0.0.1" {
@@ -357,8 +356,8 @@ pub fn apache_main(plan: &Plan, as_secondary: bool) -> Option<String> {
                 listen += &format!("Listen 0.0.0.0:{p}\n");
             }
         }
-        vhost_addrs = format!("*:{}", ports.http);
-    }
+        format!("*:{}", ports.http)
+    };
     let modules: String = APACHE_MODULES
         .iter()
         .filter(|m| dir.join("modules").join(format!("mod_{m}.so")).exists() || !dir.join("modules").exists())

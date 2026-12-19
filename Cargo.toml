@@ -1,7 +1,8 @@
 [package]
 name = "serveforge"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
+rust-version = "1.89"
 description = "Local web development stack for Windows: web servers, PHP, databases, mail catcher and an FTP client"
 authors = ["Zheer Khalid (https://zheer.dev)"]
 homepage = "https://zheer.dev"
@@ -32,7 +33,7 @@ native-tls = "0.2"
 schannel = "0.1"
 # Integrity of every download, and archives.
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 # Registry: start on login, Visual C++ runtime detection.
 winreg = "0.52"
@@ -47,7 +48,7 @@ base64 = "0.22"
 getrandom = "0.2"
 # SFTP: Ed25519 keys in OpenSSH's own format (libssh2 with Windows CNG has
 # no Ed25519 and cannot read that format).
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 bcrypt-pbkdf = "0.10"
 aes = "0.8"
 ctr = "0.9"

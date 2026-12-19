@@ -455,7 +455,7 @@ impl ServicesPage {
             let hdr = widgets::table_header(ui);
             let cols = columns(hdr);
             for (i, title) in ["Service", "Ports", "Process IDs", "Memory", "CPU", "Running for"].iter().enumerate() {
-                widgets::header_cell(ui, cols[i], title, None, false, i >= 3 && i <= 4);
+                widgets::header_cell(ui, cols[i], title, None, false, (3..=4).contains(&i));
             }
             for s in &list {
                 let st = ctl.status_of(&s.id);
