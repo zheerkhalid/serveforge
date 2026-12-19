@@ -18,7 +18,7 @@ pub enum Outcome {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    crate::installer::hex(&Sha256::digest(bytes))
+    crate::packages::hex(&Sha256::digest(bytes))
 }
 
 /// The record of generated files, kept in one folder (`etc`).

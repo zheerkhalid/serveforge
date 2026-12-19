@@ -2,7 +2,7 @@
 //! and the internal entry points (mail catcher process, elevated hosts helper).
 
 use crate::catalog::Catalog;
-use crate::installer;
+use crate::packages;
 use crate::paths::Layout;
 use crate::services::{self, Ctx, Service, State};
 use crate::settings::{self, Settings};
@@ -343,7 +343,7 @@ fn run_inner(c: Command) -> Result<i32, String> {
         }
         Command::Use { id, version } => {
             let mut e = env();
-            if !installer::is_installed(&e.layout, &id, &version) {
+            if !packages::is_installed(&e.layout, &id, &version) {
                 return Err(format!("{id} {version} is not installed."));
             }
             e.settings.active.insert(id.clone(), version.clone());
@@ -355,7 +355,7 @@ fn run_inner(c: Command) -> Result<i32, String> {
             let e = env();
             let cat = Catalog::load(&e.app_dir);
             for comp in &cat.components {
-                let inst = installer::installed_versions(&e.layout, &comp.id);
+                let inst = packages::installed_versions(&e.layout, &comp.id);
                 println!("{:<12} {:<28} {}", comp.id, comp.name, comp.license);
                 for v in &comp.versions {
                     let mark = if inst.contains(&v.version) { "installed" } else { "" };
@@ -376,18 +376,18 @@ fn run_inner(c: Command) -> Result<i32, String> {
             };
             if let Some(f) = from {
                 // The file is copied into the download cache; its hash is still checked.
-                let dest = e.layout.downloads().join(installer::download_name(comp, ver));
+                let dest = e.layout.downloads().join(packages::download_name(comp, ver));
                 std::fs::copy(&f, &dest).map_err(|err| format!("Could not copy {}: {err}", f.display()))?;
             }
             println!("Installing {} {} ...", comp.name, ver.version);
-            let job = installer::Job::default();
-            let dir = installer::install(&e.layout, comp, ver, &job)?;
+            let job = packages::Job::default();
+            let dir = packages::install(&e.layout, comp, ver, &job)?;
             println!("Installed to {} (SHA-256 verified).", dir.display());
             Ok(0)
         }
         Command::Uninstall { id, version } => {
             let e = env();
-            installer::uninstall(&e.layout, &id, &version)?;
+            packages::uninstall(&e.layout, &id, &version)?;
             println!("Removed {id} {version}.");
             Ok(0)
         }

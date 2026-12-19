@@ -365,7 +365,7 @@ struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     fn new(layout: &'a Layout, settings: &'a Settings, php_spec: &str, progress: &'a dyn Fn(String)) -> Ctx<'a> {
-        let installed = crate::installer::installed_versions(layout, "php");
+        let installed = crate::packages::installed_versions(layout, "php");
         let php = crate::stack::resolve_php(&installed, settings.active_version("php"), php_spec).map(|v| {
             let dir = layout.component_version("php", &v);
             (v, dir)
@@ -796,8 +796,8 @@ fn wordpress_download(ctx: &Ctx, folder: &Path) -> Result<(), String> {
         return Err("The WordPress download does not match its published SHA-1, so it was not used.".into());
     }
     ctx.say("Unpacking WordPress".to_string());
-    let job = crate::installer::Job::default();
-    let r = crate::installer::unzip(&zip, folder, Some("wordpress"), &job);
+    let job = crate::packages::Job::default();
+    let r = crate::packages::unzip(&zip, folder, Some("wordpress"), &job);
     let _ = std::fs::remove_file(&zip);
     r
 }
@@ -1251,7 +1251,7 @@ mod tests {
         assert!(create(&layout, &s, "app", Kind::Node, &Options::default(), |_| {}).unwrap_err().contains("Node.js"));
         let node_dir = layout.component_version("node", "24.1.0");
         std::fs::create_dir_all(&node_dir).unwrap();
-        std::fs::write(node_dir.join(crate::installer::MARKER), "{}").unwrap();
+        std::fs::write(node_dir.join(crate::packages::MARKER), "{}").unwrap();
         let node = create(&layout, &s, "app", Kind::Node, &Options::default(), |_| {}).unwrap();
         let port = node.options.proxy_port.unwrap();
         assert!(port >= 3000);

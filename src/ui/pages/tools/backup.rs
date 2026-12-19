@@ -139,7 +139,7 @@ fn target(name: &str, app_dir: &Path, layout: &Layout) -> Option<PathBuf> {
     if !ETC_DIRS.contains(&top) {
         return None;
     }
-    let rel = crate::installer::safe_relative(rest)?;
+    let rel = crate::packages::safe_relative(rest)?;
     let full = layout.etc().join(rel);
     wanted(&full).then_some(full)
 }

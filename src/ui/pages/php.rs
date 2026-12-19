@@ -124,7 +124,7 @@ impl PhpPage {
                 Task::ready(ctl.installed("php"))
             } else {
                 let layout = sh.layout();
-                Task::spawn(ctx, move || crate::installer::installed_versions(&layout, "php"))
+                Task::spawn(ctx, move || crate::packages::installed_versions(&layout, "php"))
             });
         }
         if let Some(v) = poll(&mut self.versions_task) {
@@ -153,7 +153,7 @@ impl PhpPage {
             if id == "xdebug" {
                 self.reload_info();
                 // The controller drops failed jobs silently: say why it failed.
-                if let crate::installer::Stage::Failed(e) = stage {
+                if let crate::packages::Stage::Failed(e) = stage {
                     sh.toast(format!("Xdebug could not be installed: {e}"), true);
                 }
             }

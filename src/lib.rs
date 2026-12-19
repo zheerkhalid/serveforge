@@ -17,7 +17,7 @@ pub mod cli;
 pub mod ftp;
 pub mod generated;
 pub mod hosts;
-pub mod installer;
+pub mod packages;
 pub mod mail;
 pub mod paths;
 pub mod scaffold;

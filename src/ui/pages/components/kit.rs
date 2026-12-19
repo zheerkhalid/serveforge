@@ -1,7 +1,7 @@
 //! Small pieces shared by the Databases, PHP and Components pages: panes that
 //! fill a rectangle, tool bars, text boxes, install progress and links.
 
-use crate::installer::{Job, Progress, Stage};
+use crate::packages::{Job, Progress, Stage};
 use crate::paths::fmt_bytes;
 use crate::ui::control::Controller;
 use crate::ui::shared::Shared;

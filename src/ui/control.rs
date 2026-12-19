@@ -4,7 +4,7 @@
 //! a process, a port or the network.
 
 use crate::catalog::Catalog;
-use crate::installer::{self, Job};
+use crate::packages::{self, Job};
 use crate::paths::Layout;
 use crate::services::{self, Ctx, Service, StartError, State};
 use crate::settings::Settings;
@@ -117,7 +117,7 @@ impl Controller {
         if self.demo {
             super::demo::installed(id)
         } else {
-            installer::installed_versions(&self.plan.layout, id)
+            packages::installed_versions(&self.plan.layout, id)
         }
     }
 
@@ -245,13 +245,13 @@ impl Controller {
             if job.is_finished() {
                 finished = true;
                 match job.get().stage {
-                    installer::Stage::Done => {
+                    packages::Stage::Done => {
                         if !settings.active.contains_key(id) {
                             settings.active.insert(id.clone(), v.clone());
                             settings_changed = true;
                         }
                     }
-                    installer::Stage::Failed(e) => {
+                    packages::Stage::Failed(e) => {
                         failures.push(format!("{id} {v} could not be installed: {e}"));
                     }
                     _ => {}
@@ -463,13 +463,13 @@ impl Controller {
         if self.installs.iter().any(|(i, v, _)| i == id && v == version) {
             return;
         }
-        match installer::spawn_install(self.plan.layout.clone(), &self.catalog, id, version) {
+        match packages::spawn_install(self.plan.layout.clone(), &self.catalog, id, version) {
             Ok(job) => self.installs.push((id.to_string(), version.to_string(), job)),
             Err(e) => self.notes.push((e, true)),
         }
     }
 
-    pub fn install_progress(&self, id: &str, version: &str) -> Option<installer::Progress> {
+    pub fn install_progress(&self, id: &str, version: &str) -> Option<packages::Progress> {
         self.installs.iter().find(|(i, v, _)| i == id && v == version).map(|(_, _, j)| j.get())
     }
 

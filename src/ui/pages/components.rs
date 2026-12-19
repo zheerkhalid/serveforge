@@ -5,7 +5,7 @@
 pub mod kit;
 
 use crate::catalog::{Catalog, Component, Kind, Version};
-use crate::installer::{self, Progress, Stage};
+use crate::packages::{self, Progress, Stage};
 use crate::paths::{dir_size, fmt_bytes};
 use crate::ui::control::Controller;
 use crate::ui::shared::Shared;
@@ -142,7 +142,7 @@ impl ComponentsPage {
                 Task::spawn(ctx, move || {
                     ids.into_iter()
                         .map(|id| {
-                            let v = installer::installed_versions(&layout, &id);
+                            let v = packages::installed_versions(&layout, &id);
                             (id, v)
                         })
                         .collect()
@@ -269,7 +269,7 @@ impl ComponentsPage {
                 self.update_note = Some(("The demo does not go online. You have the newest catalog.".into(), false));
             } else {
                 let (dir, url, cat) = (sh.app_dir.clone(), sh.settings.catalog_url.clone(), ctl.catalog.clone());
-                self.update_task = Some(Task::spawn(&ctx, move || installer::update_catalog(&dir, &url, &cat)));
+                self.update_task = Some(Task::spawn(&ctx, move || packages::update_catalog(&dir, &url, &cat)));
             }
         }
 
@@ -653,7 +653,7 @@ impl ComponentsPage {
             }
             let layout = sh.layout();
             let (i, v) = (id.clone(), version.clone());
-            self.removing = Some(((id, version), Task::spawn(ctx, move || installer::uninstall(&layout, &i, &v))));
+            self.removing = Some(((id, version), Task::spawn(ctx, move || packages::uninstall(&layout, &i, &v))));
         }
     }
 }

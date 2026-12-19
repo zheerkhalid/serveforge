@@ -47,7 +47,7 @@ impl Site {
     pub fn document_root(&self) -> PathBuf {
         let d = self.options.docroot.trim().trim_matches(['/', '\\']);
         if !d.is_empty() {
-            if let Some(rel) = crate::installer::safe_relative(d) {
+            if let Some(rel) = crate::packages::safe_relative(d) {
                 return self.folder.join(rel);
             }
         }

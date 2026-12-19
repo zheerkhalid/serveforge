@@ -49,7 +49,7 @@ pub fn validate(base: &SiteOptions, d: &Draft) -> Result<SiteOptions, String> {
     o.php = d.php.trim().to_string();
     o.server = d.server;
     let root = d.docroot.trim().trim_matches(['/', '\\']).replace('/', "\\");
-    if !root.is_empty() && (root.contains(':') || crate::installer::safe_relative(&root).is_none()) {
+    if !root.is_empty() && (root.contains(':') || crate::packages::safe_relative(&root).is_none()) {
         return Err("The document root must be a folder inside the site folder, such as public.".into());
     }
     o.docroot = root;

@@ -351,7 +351,7 @@ mod tests {
     fn fake_install(layout: &Layout, id: &str, ver: &str) {
         let d = layout.component_version(id, ver);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(crate::installer::MARKER), "{}").unwrap();
+        std::fs::write(d.join(crate::packages::MARKER), "{}").unwrap();
     }
 
     fn setup(name: &str) -> (PathBuf, Layout) {

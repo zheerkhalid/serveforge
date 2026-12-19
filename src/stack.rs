@@ -7,7 +7,7 @@
 
 use crate::catalog::{cmp_versions, major_minor};
 use crate::generated::{Outcome, Registry};
-use crate::installer;
+use crate::packages;
 use crate::paths::{fwd, Layout};
 use crate::settings::{Settings, WebServer};
 use crate::sites::{Site, SiteStore};
@@ -87,7 +87,7 @@ pub struct Plan {
 
 /// The active (or newest installed) version of a component and its folder.
 pub fn active(layout: &Layout, settings: &Settings, id: &str) -> Option<(String, PathBuf)> {
-    let installed = installer::installed_versions(layout, id);
+    let installed = packages::installed_versions(layout, id);
     let pick = settings
         .active_version(id)
         .filter(|v| installed.iter().any(|i| i == v))
@@ -123,7 +123,7 @@ impl Plan {
     }
 
     pub fn with_sites(layout: &Layout, settings: &Settings, sites: Vec<Site>) -> Plan {
-        let installed_php = installer::installed_versions(layout, "php");
+        let installed_php = packages::installed_versions(layout, "php");
         let default_php = resolve_php(&installed_php, settings.active_version("php"), "");
         let mut pools: BTreeMap<String, PhpPool> = BTreeMap::new();
         let mut add_pool = |version: &str| -> String {
@@ -766,7 +766,7 @@ pub fn php_ascii_dir(dir: &Path, tag: &str) -> Option<PathBuf> {
         .join("ascii");
     let hash = sha2::Sha256::digest(dir.to_string_lossy().to_lowercase().as_bytes());
     let tag: String = tag.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    crate::sys::ascii_dir(dir, &links, &format!("{tag}-{}", installer::hex(&hash[..4])))
+    crate::sys::ascii_dir(dir, &links, &format!("{tag}-{}", packages::hex(&hash[..4])))
 }
 
 /// The php.ini path to hand to PHP (`-c` / PHPRC), in ASCII when needed.
@@ -861,7 +861,7 @@ pub fn php_ini(plan: &Plan, pool: &PhpPool, opts: &PhpOptions, base: &str) -> St
 /// The installed Xdebug DLL matching a PHP version, if any.
 pub fn xdebug_dll(layout: &Layout, php_version: &str) -> Option<PathBuf> {
     let want = format!("-php{}", major_minor(php_version));
-    installer::installed_versions(layout, "xdebug")
+    packages::installed_versions(layout, "xdebug")
         .into_iter()
         .find(|v| v.ends_with(&want))
         .map(|v| layout.component_version("xdebug", &v).join("php_xdebug.dll"))
@@ -1194,7 +1194,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "x").unwrap();
         }
-        std::fs::write(d.join(installer::MARKER), "{}").unwrap();
+        std::fs::write(d.join(packages::MARKER), "{}").unwrap();
     }
 
     fn setup(name: &str) -> (PathBuf, Layout, Settings) {

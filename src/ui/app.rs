@@ -715,7 +715,7 @@ impl App {
         if install {
             for (id, _) in set {
                 if let Some(v) = self.ctl.catalog.recommended(id).map(|v| v.version.clone()) {
-                    if !crate::installer::is_installed(&self.ctl.plan.layout, id, &v) {
+                    if !crate::packages::is_installed(&self.ctl.plan.layout, id, &v) {
                         self.ctl.install(id, &v);
                     }
                 }
