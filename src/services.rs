@@ -550,7 +550,7 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
                             let _ = std::fs::write(beside(&data, "upgrade"), "");
                         }
                     }
-                    None => init_data(&data, || init_mysql(svc, &ini, &data, &ctx.secrets.db_password)).map_err(fail)?,
+                    None => init_data(&data, || init_mysql(svc, &ini, &data, ctx.secrets.root_password(&svc.kind))).map_err(fail)?,
                 }
             }
             upgraded = beside(&data, "upgrade").exists();
@@ -614,11 +614,14 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
                 let bin = svc.dir.join("bin");
                 let tool = find_exe(&bin, &["mariadb-upgrade.exe", "mysql_upgrade.exe"]);
                 let port = svc.ports.first().copied().unwrap_or(3306);
-                let (args, _tmp) = mysql_client_args(&ctx.plan.settings, layout, port, &ctx.secrets.db_password);
+                let (args, _tmp) = mysql_client_args(&ctx.plan.settings, layout, port, ctx.secrets.root_password(&svc.kind));
                 // Kept for the next start when it does not work now.
                 if run_tool(&tool, &args, &bin, &[], Duration::from_secs(600)).is_ok_and(|r| r.0) {
                     let _ = std::fs::remove_file(beside(&data_dir(layout, &svc.kind, &svc.version), "upgrade"));
                 }
+            }
+            if svc.kind == Kind::MySql {
+                apply_mysql_password(ctx, svc);
             }
             return Ok(pids);
         }
@@ -746,6 +749,27 @@ fn init_mysql(svc: &Service, ini: &Path, data: &Path, password: &str) -> Result<
             return Err(format!("Could not create the MySQL data folder:\n{}", out.trim()));
         }
         Ok(())
+    }
+}
+
+/// MySQL makes its data folder with a root account that has no password. The
+/// stored one is set on the first start (and on data folders that ServeForge
+/// 1.2.0 and older left without it).
+fn apply_mysql_password(ctx: &Ctx, svc: &Service) {
+    let stored = ctx.secrets.root_password(&svc.kind);
+    if stored.is_empty() {
+        return;
+    }
+    let conn = |password: &str| crate::db::Conn {
+        engine: crate::db::Engine::MySql,
+        bin: svc.dir.join("bin"),
+        port: svc.ports.first().copied().unwrap_or(3307),
+        password: password.to_string(),
+        tmp: ctx.plan.layout.tmp(),
+    };
+    let works = |password: &str| conn(password).query(None, "SELECT 1").is_ok();
+    if !works(stored) && works("") {
+        let _ = conn("").set_admin_password(stored);
     }
 }
 
@@ -1078,7 +1102,7 @@ impl Drop for TempFile {
 fn mysql_admin(ctx: &Ctx, svc: &Service, port: u16, cmd: &[String]) -> Result<String, String> {
     let bin = svc.dir.join("bin");
     let tool = find_exe(&bin, &["mariadb-admin.exe", "mysqladmin.exe"]);
-    let (mut args, _tmp) = mysql_client_args(&ctx.plan.settings, &ctx.plan.layout, port, &ctx.secrets.db_password);
+    let (mut args, _tmp) = mysql_client_args(&ctx.plan.settings, &ctx.plan.layout, port, ctx.secrets.root_password(&svc.kind));
     args.extend(cmd.iter().cloned());
     let (ok, out) = run_tool(&tool, &args, &bin, &[], Duration::from_secs(30))?;
     if ok {

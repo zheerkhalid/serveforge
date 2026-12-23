@@ -236,6 +236,23 @@ impl SiteStore {
             .map_err(|e| format!("Could not save the site settings: {e}"))
     }
 
+    /// Reads the file, applies `change` and saves, while no other ServeForge
+    /// (the window, the command line) can do the same. An error saves nothing.
+    pub fn update<R>(path: &Path, change: impl FnOnce(&mut SiteStore) -> Result<R, String>) -> Result<R, String> {
+        let _lock = crate::util::lock_file(path)?;
+        let mut store: SiteStore = crate::util::read_json(path)?.unwrap_or_default();
+        let r = change(&mut store)?;
+        store.save(path)?;
+        Ok(r)
+    }
+
+    /// Saves what changed in one site's choices since `base`, and keeps the
+    /// choices that were changed elsewhere meanwhile.
+    pub fn merge_site(&mut self, name: &str, base: &SiteOptions, ours: &SiteOptions) {
+        let now = self.sites.get(name).cloned().unwrap_or_default();
+        self.sites.insert(name.to_string(), crate::util::merge(base, ours, &now));
+    }
+
     /// Every folder in `www` as a site, sorted by name.
     pub fn discover(&self, www: &Path) -> Vec<Site> {
         let mut out: Vec<Site> = Vec::new();

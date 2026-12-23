@@ -26,6 +26,8 @@ pub struct Registry {
     file: PathBuf,
     base: PathBuf,
     map: BTreeMap<String, String>,
+    /// Also against another ServeForge (the command line next to the window).
+    _lock: Option<crate::util::FileLock>,
     _writing: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
@@ -39,7 +41,8 @@ impl Registry {
     /// Drop it (after [`Registry::save`]) before opening it again.
     pub fn edit(etc: &Path) -> Registry {
         let guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        Registry { _writing: Some(guard), ..Registry::open(etc) }
+        let lock = crate::util::lock_file(&etc.join(".generated.json")).ok();
+        Registry { _lock: lock, _writing: Some(guard), ..Registry::open(etc) }
     }
 
     /// For looking only.
@@ -50,6 +53,7 @@ impl Registry {
             file,
             base: etc.parent().unwrap_or(etc).to_path_buf(),
             map,
+            _lock: None,
             _writing: None,
         }
     }

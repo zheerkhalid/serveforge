@@ -3,6 +3,20 @@
 All notable changes to ServeForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-23
+
+Three problems that could cost you a file, a setting or a database login, and MySQL works now.
+
+### Fixed
+
+- **MySQL could not be used at all:** the server ran, but ServeForge could not sign in ("Host '127.0.0.1' is not allowed to connect"), and it was ended by force instead of being shut down. Existing MySQL data folders work after the next start. If you edited MySQL's `my.ini` yourself, replace `skip-name-resolve` by `loose-mysqlx=OFF` or reset the file to its default.
+- MySQL's second protocol (port 33060) listened on every network address. It is off now; MySQL answers on this PC only.
+- **MariaDB and MySQL have their own passwords.** They shared one stored password, so changing it for one locked ServeForge out of the other. The password you have now is kept for both until you change one of them.
+- **Downloads over FTP and SFTP that replace a file** go to a partial file first (`.name.xxxxxx.part`). The old file is replaced only when the new one is complete; when the connection breaks or you cancel, it stays as it was. Before, it was cut off as soon as the download started. *Retry* continues where the download stopped.
+- **The command line and the open window no longer undo each other's changes.** Ports, versions, passwords and site choices set with `ServeForge.exe` while the window is open show up in the window within a few seconds and stay, and the command line keeps what you change in the window. If both change the same setting, the later one counts.
+- A transfer that you paused or cancelled at the moment the connection broke started again by itself.
+- After `ServeForge.exe db ... password`, phpMyAdmin and Adminer sign in with the new password at once.
+
 ## [1.2.0] - 2026-12-23
 
 A full review of the program: running unattended in the notification area, backups you can trust, and files that could be lost.

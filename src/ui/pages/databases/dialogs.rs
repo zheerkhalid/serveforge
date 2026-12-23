@@ -518,7 +518,7 @@ impl DatabasesPage {
                 "The server gets the new password at once. ServeForge stores it encrypted for your Windows account and gives it to phpMyAdmin and Adminer.",
             );
             if engine != Engine::Postgres {
-                ui.label(RichText::new("MariaDB and MySQL share this stored password.").size(12.0).color(p.faint));
+                ui.label(RichText::new("MariaDB and MySQL each have their own password.").size(12.0).color(p.faint));
             }
             ui.add_space(10.0);
             kit::label(ui, "New password");
@@ -570,13 +570,8 @@ impl DatabasesPage {
         let stored = sealed.clone();
         self.act(ctx, sh, engine, "Changing the password", After::Password(engine, sealed), move |c| {
             set_admin_password(c, &new)?;
-            let mut s = crate::settings::Settings::load(&app_dir);
-            match engine {
-                Engine::Postgres => s.pg_password = stored,
-                _ => s.db_root_password = stored,
-            }
-            Ok(match s.save(&app_dir) {
-                Ok(()) => "Password changed. phpMyAdmin and Adminer use the new one.".to_string(),
+            Ok(match crate::settings::Settings::update(&app_dir, |s| s.set_sealed_password(engine, stored)) {
+                Ok(_) => "Password changed. phpMyAdmin and Adminer use the new one.".to_string(),
                 Err(e) => format!("Password changed. {e}"),
             })
         });

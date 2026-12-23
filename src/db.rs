@@ -73,10 +73,7 @@ impl Conn {
                 Engine::MySql => services::mysql_port(settings),
                 Engine::Postgres => settings.ports.postgres,
             },
-            password: match engine {
-                Engine::Postgres => settings.postgres_password(),
-                _ => settings.db_password(),
-            },
+            password: settings.password(engine),
             tmp: layout.tmp(),
         })
     }

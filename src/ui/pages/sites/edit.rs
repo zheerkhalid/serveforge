@@ -83,10 +83,11 @@ pub fn validate(base: &SiteOptions, d: &Draft) -> Result<SiteOptions, String> {
 /// Saves the options: picks a network port when sharing is new, makes the
 /// HTTPS certificate when it is missing. Blocking (port checks, key
 /// generation); run it on a thread. Returns a short summary.
-pub fn save_site(layout: &Layout, settings: &Settings, name: &str, mut o: SiteOptions, share: bool) -> Result<String, String> {
-    let mut store = SiteStore::load(&layout.sites_file());
+/// `base` is what the dialog started from: only the differences are saved.
+pub fn save_site(layout: &Layout, settings: &Settings, name: &str, base: &SiteOptions, mut o: SiteOptions, share: bool) -> Result<String, String> {
     let mut notes = Vec::new();
     if share && o.share_port.is_none() {
+        let store = SiteStore::load(&layout.sites_file());
         let p = &settings.ports;
         let mut used = crate::scaffold::reserved_ports(settings);
         for (n, s) in &store.sites {
@@ -113,8 +114,10 @@ pub fn save_site(layout: &Layout, settings: &Settings, name: &str, mut o: SiteOp
             notes.push("made the HTTPS certificate".into());
         }
     }
-    store.sites.insert(name.to_string(), o);
-    store.save(&layout.sites_file())?;
+    SiteStore::update(&layout.sites_file(), |store| {
+        store.merge_site(name, base, &o);
+        Ok(())
+    })?;
     Ok(if notes.is_empty() { "Saved.".into() } else { format!("Saved. {}.", notes.join(", ")) })
 }
 
@@ -326,7 +329,8 @@ impl EditSite {
             let settings = sh.settings.clone();
             let name = self.site.name.clone();
             let share = self.share;
-            self.task = Some(Task::spawn(ui.ctx(), move || save_site(&layout, &settings, &name, options, share)));
+            let base = self.site.options.clone();
+            self.task = Some(Task::spawn(ui.ctx(), move || save_site(&layout, &settings, &name, &base, options, share)));
         }
         keep
     }
@@ -387,6 +391,24 @@ mod tests {
     }
 
     #[test]
+    fn saving_keeps_what_the_command_line_changed_meanwhile() {
+        let root = std::env::temp_dir().join(format!("sf-site-edit2-{}", crate::sys::random_token(8)));
+        let layout = Layout::new(&root, root.join("www"));
+        // The dialog was opened with these choices.
+        let base = SiteOptions { php: "8.3".into(), kind: "php".into(), ..Default::default() };
+        // Then "ServeForge.exe site shop php 8.4" ran.
+        let mut store = SiteStore::default();
+        store.sites.insert("shop".into(), SiteOptions { php: "8.4".into(), ..base.clone() });
+        store.save(&layout.sites_file()).unwrap();
+        // The dialog saves another document root.
+        let ours = SiteOptions { docroot: "public".into(), ..base.clone() };
+        save_site(&layout, &Settings::default(), "shop", &base, ours, false).unwrap();
+        let saved = &SiteStore::load(&layout.sites_file()).sites["shop"];
+        assert_eq!((saved.php.as_str(), saved.docroot.as_str(), saved.kind.as_str()), ("8.4", "public", "php"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn saving_picks_a_share_port_and_makes_the_certificate() {
         let root = std::env::temp_dir().join(format!("sf-site-edit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -397,7 +419,7 @@ mod tests {
         store.sites.insert("other".into(), SiteOptions { share_port: Some(38_150), ..Default::default() });
         store.save(&layout.sites_file()).unwrap();
         let o = SiteOptions { https: true, ..Default::default() };
-        let msg = save_site(&layout, &settings, "shop", o, true).unwrap();
+        let msg = save_site(&layout, &settings, "shop", &SiteOptions::default(), o, true).unwrap();
         assert!(msg.contains("Shared on port"));
         let saved = SiteStore::load(&layout.sites_file());
         let port = saved.sites["shop"].share_port.unwrap();

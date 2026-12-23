@@ -482,6 +482,10 @@ impl FtpView {
             if let Some(mut s) = t.session.take() {
                 s.shutdown();
             }
+            if !t.demo {
+                // The queue ends with the program: no partial files stay behind.
+                self.queue.lock().cancel_tab(t.id);
+            }
         }
         if let Some(mut s) = self.server.running.take() {
             s.stop();

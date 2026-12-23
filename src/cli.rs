@@ -320,8 +320,9 @@ fn run_inner(c: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::SetPort { name, port } => {
-            let mut e = env();
-            let p = &mut e.settings.ports;
+            let e = env();
+            let mut ports = e.settings.ports.clone();
+            let p = &mut ports;
             let slot = match name.as_str() {
                 "http" => &mut p.http,
                 "https" => &mut p.https,
@@ -337,17 +338,18 @@ fn run_inner(c: Command) -> Result<i32, String> {
                 _ => return Err(format!("Unknown port name {name}.")),
             };
             *slot = port;
-            e.settings.save(&e.app_dir)?;
+            Settings::update(&e.app_dir, |s| s.ports = crate::util::merge(&e.settings.ports, &ports, &s.ports))?;
             println!("{name} port set to {port}. Restart the services to use it.");
             Ok(0)
         }
         Command::Use { id, version } => {
-            let mut e = env();
+            let e = env();
             if !packages::is_installed(&e.layout, &id, &version) {
                 return Err(format!("{id} {version} is not installed."));
             }
-            e.settings.active.insert(id.clone(), version.clone());
-            e.settings.save(&e.app_dir)?;
+            Settings::update(&e.app_dir, |s| {
+                s.active.insert(id.clone(), version.clone());
+            })?;
             println!("{id} {version} is now the active version.");
             Ok(0)
         }
@@ -563,7 +565,7 @@ fn site_command(args: &[String]) -> Result<i32, String> {
     let e = env();
     let name = &args[0];
     let store_path = e.layout.sites_file();
-    let mut store = SiteStore::load(&store_path);
+    let store = SiteStore::load(&store_path);
     let sites = store.discover(&e.layout.www);
     let site = sites.iter().find(|s| &s.name == name).ok_or(format!("There is no site called {name}. Sites are the folders in {}.", e.layout.www.display()))?;
     let mut opts = site.options.clone();
@@ -596,8 +598,10 @@ fn site_command(args: &[String]) -> Result<i32, String> {
         }
         i += 2;
     }
-    store.sites.insert(name.clone(), opts);
-    store.save(&store_path)?;
+    SiteStore::update(&store_path, |store| {
+        store.merge_site(name, &site.options, &opts);
+        Ok(())
+    })?;
     let plan = Plan::build(&e.layout, &e.settings);
     let secrets = crate::stack::Secrets::load(&e.layout, &e.settings);
     let rep = crate::stack::write_configs(&plan, &secrets);
@@ -649,13 +653,13 @@ fn db_command(args: &[String]) -> Result<i32, String> {
         "password" => {
             let new = arg(2)?;
             conn.set_admin_password(&new)?;
-            let mut s = e.settings.clone();
             let sealed = crate::sys::seal(&new)?;
-            match engine {
-                Engine::Postgres => s.pg_password = sealed,
-                _ => s.db_root_password = sealed,
+            let settings = Settings::update(&e.app_dir, |s| s.set_sealed_password(engine, sealed))?;
+            // phpMyAdmin and Adminer sign in with the new one.
+            let secrets = crate::stack::Secrets::load(&e.layout, &settings);
+            for err in crate::stack::write_configs(&Plan::build(&e.layout, &settings), &secrets).errors {
+                eprintln!("{err}");
             }
-            s.save(&e.app_dir)?;
             println!("The password was changed and saved (encrypted for this Windows user).");
         }
         "query" => {

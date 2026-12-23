@@ -355,8 +355,18 @@ impl SettingsPage {
         }
         // Port drafts follow the settings unless the user is editing them.
         let current = sh.settings.ports.clone();
-        if self.drafts_from.as_ref() != Some(&current) && !self.ports_dirty() {
+        if self.drafts_from.as_ref() != Some(&current) {
+            // Changed on the command line: only the edited fields stay.
+            let edited: Vec<Option<String>> = match &self.drafts_from {
+                Some(from) => ports::ALL.iter().zip(&self.drafts).map(|(f, d)| (*d != f.get(from).to_string()).then(|| d.clone())).collect(),
+                None => Vec::new(),
+            };
             self.load_drafts(&current);
+            for (draft, e) in self.drafts.iter_mut().zip(edited) {
+                if let Some(e) = e {
+                    *draft = e;
+                }
+            }
         }
         // Who holds the ports (every few seconds, on a thread).
         if let Some(m) = task::poll(&mut self.owners_task) {

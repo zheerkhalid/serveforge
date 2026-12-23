@@ -116,7 +116,7 @@ impl ToolsPage {
             self.preview = None;
             match r {
                 Ok(n) => {
-                    sh.settings = Settings::load(&sh.app_dir);
+                    sh.load_settings();
                     ctl.apply_changes(&sh.settings);
                     self.info = None;
                     sh.toast(format!("Restored {n} files. The configuration was written again."), false);

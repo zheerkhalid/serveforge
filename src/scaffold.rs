@@ -302,9 +302,10 @@ pub fn create(
         }
     }
     progress("Saving the site settings".into());
-    let mut store = SiteStore::load(&layout.sites_file());
-    store.sites.insert(name.to_string(), options.clone());
-    store.save(&layout.sites_file())?;
+    SiteStore::update(&layout.sites_file(), |store| {
+        store.sites.insert(name.to_string(), options.clone());
+        Ok(())
+    })?;
     guard.armed = false;
     progress(format!("Done: {url}"));
     Ok(Site { name: name.to_string(), folder, options })
@@ -891,7 +892,7 @@ fn wordpress_setup(ctx: &Ctx, folder: &Path, name: &str) -> Result<(), String> {
     let conn = ctx.create_database(&db);
     let (port, password) = match &conn {
         Some(c) => (c.port, c.password.clone()),
-        None => (ctx.settings.ports.mysql, ctx.settings.db_password()),
+        None => (ctx.settings.ports.mysql, ctx.settings.password(Engine::MariaDb)),
     };
     ctx.say("Writing wp-config.php with fresh security keys".to_string());
     let sample = std::fs::read_to_string(folder.join("wp-config-sample.php"))
@@ -1009,10 +1010,10 @@ pub fn remove_site(layout: &Layout, site: &Site, recycle: bool) -> Result<(), St
         // The folder first: if Windows refuses (a file is open), nothing else changes.
         recycle_path(&site.folder)?;
     }
-    let mut store = SiteStore::load(&layout.sites_file());
-    if store.sites.remove(&site.name).is_some() {
-        store.save(&layout.sites_file())?;
-    }
+    SiteStore::update(&layout.sites_file(), |store| {
+        store.sites.remove(&site.name);
+        Ok(())
+    })?;
     let mut reg = crate::generated::Registry::edit(&layout.etc());
     for server in ["apache", "nginx"] {
         let p = layout.etc().join(server).join("sites").join(format!("{}.conf", site.name));

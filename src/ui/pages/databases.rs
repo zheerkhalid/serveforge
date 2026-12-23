@@ -404,10 +404,7 @@ impl DatabasesPage {
                             self.load_users(ctx, sh, engine);
                         }
                         After::Password(e, sealed) => {
-                            match e {
-                                Engine::Postgres => sh.settings.pg_password = sealed,
-                                _ => sh.settings.db_root_password = sealed,
-                            }
+                            sh.settings.set_sealed_password(e, sealed);
                             sh.touch_settings();
                             // phpMyAdmin and Adminer get the new password.
                             ctl.apply_changes(&sh.settings);
@@ -1305,10 +1302,8 @@ impl DatabasesPage {
     fn access_ui(&mut self, ui: &mut Ui, sh: &mut Shared, ctl: &mut Controller, engine: Engine) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
-        let (account, has_password) = match engine {
-            Engine::Postgres => ("postgres", !sh.settings.pg_password.is_empty()),
-            _ => ("root", !sh.settings.db_root_password.is_empty()),
-        };
+        let account = if engine == Engine::Postgres { "postgres" } else { "root" };
+        let has_password = !sh.settings.sealed_password(engine).is_empty();
         let mut change = false;
         let mut users = false;
         let mut auto_changed = false;

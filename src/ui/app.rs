@@ -100,6 +100,7 @@ pub struct App {
     welcome_open: bool,
     autostart: bool,
     started_once: bool,
+    settings_checked: std::time::Instant,
     minimize_pending: bool,
     exit_dialog: bool,
     exit_confirmed: bool,
@@ -144,6 +145,7 @@ impl App {
         } else {
             Settings::load(&app_dir)
         };
+        let settings_base = settings.clone();
         if options.light {
             settings.theme = crate::settings::ThemeChoice::Light;
         }
@@ -156,6 +158,8 @@ impl App {
             ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
         });
         let sh = Shared {
+            settings_base,
+            settings_stamp: None,
             demo: options.demo,
             screenshot: options.screenshot.is_some(),
             elevated: !options.demo && crate::sys::is_elevated(),
@@ -211,6 +215,7 @@ impl App {
             welcome_open,
             autostart: options.autostart,
             started_once: false,
+            settings_checked: std::time::Instant::now(),
             minimize_pending: options.autostart,
             exit_dialog: false,
             exit_confirmed: false,
@@ -491,6 +496,12 @@ impl App {
     /// Controller messages, service autostart, settings that changed elsewhere.
     fn pump(&mut self, ctx: &egui::Context) {
         self.sh.unread_mail = self.mail.badge().unwrap_or(0);
+        if self.settings_checked.elapsed() > std::time::Duration::from_secs(1) {
+            self.settings_checked = std::time::Instant::now();
+            if self.sh.reload_settings() {
+                self.ctl.refresh_plan(&self.sh.settings);
+            }
+        }
         if self.ctl.pump(&mut self.sh.settings, ctx) {
             self.sh.touch_settings();
         }
@@ -756,12 +767,11 @@ impl App {
         if !self.sh.settings_dirty {
             return;
         }
-        self.sh.settings_dirty = false;
         if self.sh.demo {
+            self.sh.settings_dirty = false;
             return;
         }
-        self.sh.settings.sanitize();
-        if let Err(e) = self.sh.settings.save(&self.sh.app_dir) {
+        if let Err(e) = self.sh.save_settings() {
             self.sh.toast(e, true);
         }
         if let Some(t) = &self.tray {

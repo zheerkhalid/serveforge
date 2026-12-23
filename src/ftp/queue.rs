@@ -4,7 +4,8 @@
 //! States: `Queued -> Running -> Done`, with `Paused`, `Conflict` (the
 //! target exists and the user must choose), `Failed` (after three automatic
 //! retries with back-off for network errors), `Cancelled` and `Skipped`.
-//! Partial files are resumed from their current size (REST / seek).
+//! Partial files are resumed from their current size (REST / seek). A download
+//! that replaces a file goes to a partial file next to it first.
 
 use super::client::{self, ConnectParams, Error, Remote};
 use super::known_hosts::{KnownHosts, Trust};
@@ -79,6 +80,9 @@ pub struct Job {
     /// The last error of an automatic retry, shown while waiting.
     pub note: String,
     sample: Option<(Instant, u64)>,
+    /// A download that replaces a file: the partial file it is written to,
+    /// and the size on the server that it belongs to.
+    part: Option<(PathBuf, u64)>,
 }
 
 impl Job {
@@ -189,6 +193,7 @@ impl Queue {
             purpose: Purpose::Normal,
             note: String::new(),
             sample: None,
+            part: None,
         });
         id
     }
@@ -213,6 +218,7 @@ impl Queue {
                 speed: 0.0,
                 note: String::new(),
                 sample: None,
+                part: None,
                 ..p.clone()
             });
         }
@@ -267,6 +273,19 @@ impl Queue {
             j.done = j.size.max(j.done);
             j.speed = 0.0;
             j.note.clear();
+            j.part = None;
+        }
+    }
+
+    /// Deletes the partial file of a job that ended without finishing.
+    fn discard_part(&mut self, id: u64) {
+        if let Some(j) = self.get_mut(id) {
+            if let Some((path, _)) = j.part.take() {
+                let _ = std::fs::remove_file(path);
+                // "Retry" starts over; never appends to the file that was kept.
+                j.done = 0;
+                j.policy = Some(Policy::Overwrite);
+            }
         }
     }
 
@@ -289,18 +308,18 @@ impl Queue {
     pub fn fail(&mut self, id: u64, err: &Error, now: Instant) {
         let Some(j) = self.get_mut(id) else { return };
         j.speed = 0.0;
+        if j.state != State::Running {
+            // Paused or cancelled meanwhile: that stays.
+            return;
+        }
         match err {
-            Error::Aborted => {
-                if j.state == State::Running {
-                    j.state = State::Paused;
-                }
-            }
+            Error::Aborted => j.state = State::Paused,
             Error::Net(msg) if j.attempts + 1 < MAX_ATTEMPTS => {
                 j.attempts += 1;
                 j.state = State::Queued;
                 j.next_try = Some(now + backoff(j.attempts));
                 j.note = msg.clone();
-                if j.done > 0 {
+                if j.done > 0 && j.part.is_none() {
                     j.policy = Some(Policy::Resume);
                 }
             }
@@ -344,7 +363,7 @@ impl Queue {
             if j.state == State::Paused {
                 j.state = State::Queued;
                 j.next_try = None;
-                if j.done > 0 {
+                if j.done > 0 && j.part.is_none() {
                     j.policy = Some(Policy::Resume);
                 }
             }
@@ -353,9 +372,14 @@ impl Queue {
 
     pub fn cancel(&mut self, id: u64) {
         if let Some(j) = self.get_mut(id) {
+            // The worker of a running job cleans up when it stops.
+            let running = j.state == State::Running;
             if !j.finished() {
                 j.state = State::Cancelled;
                 j.speed = 0.0;
+            }
+            if !running {
+                self.discard_part(id);
             }
         }
     }
@@ -367,7 +391,7 @@ impl Queue {
                 j.attempts = 0;
                 j.next_try = None;
                 j.note.clear();
-                if j.done > 0 {
+                if j.done > 0 && j.part.is_none() {
                     j.policy = Some(Policy::Resume);
                 }
             }
@@ -551,15 +575,7 @@ fn worker_loop(tab: u64, params: ConnectParams, trust: TrustSource, queue: Share
         }
         let c = conn.as_mut().expect("connection");
         let result = run_job(c.as_mut(), &job, &queue, &waker, &stop);
-        {
-            let mut q = queue.lock();
-            match &result {
-                Ok(Outcome::Done) => q.finish(job.id),
-                Ok(Outcome::Skipped) => q.skip(job.id),
-                Ok(Outcome::Conflict(n)) => q.conflict(job.id, *n),
-                Err(e) => q.fail(job.id, e, Instant::now()),
-            }
-        }
+        record(&queue, &job, &result);
         if matches!(result, Err(Error::Net(_) | Error::Aborted)) {
             // The connection may be half-way through a transfer: start afresh.
             if let Some(mut c) = conn.take() {
@@ -572,6 +588,20 @@ fn worker_loop(tab: u64, params: ConnectParams, trust: TrustSource, queue: Share
     }
     if let Some(mut c) = conn.take() {
         c.close();
+    }
+}
+
+/// Notes in the queue how a job ended.
+fn record(queue: &SharedQueue, job: &Job, result: &client::Result<Outcome>) {
+    let mut q = queue.lock();
+    match result {
+        Ok(Outcome::Done) => q.finish(job.id),
+        Ok(Outcome::Skipped) => q.skip(job.id),
+        Ok(Outcome::Conflict(n)) => q.conflict(job.id, *n),
+        Err(e) => q.fail(job.id, e, Instant::now()),
+    }
+    if q.get(job.id).is_none_or(|j| j.state == State::Cancelled) {
+        q.discard_part(job.id);
     }
 }
 
@@ -609,8 +639,21 @@ fn run_job(c: &mut dyn Remote, job: &Job, queue: &SharedQueue, waker: &Waker, st
                 j.size = source;
             }
             let mut local = job.local.clone();
+            // A link is followed, so that the file behind it is replaced.
+            if std::fs::symlink_metadata(&local).is_ok_and(|m| m.file_type().is_symlink()) {
+                local = std::fs::canonicalize(&local).unwrap_or(local);
+            }
             let target = std::fs::metadata(&local).ok().filter(|m| m.is_file()).map(|m| m.len());
-            let offset = match plan(policy, source, target) {
+            let mut part = job.part.as_ref().map(|(p, _)| p.clone());
+            let planned = match &job.part {
+                // Continue the partial file, unless the file on the server changed.
+                Some((p, of)) => {
+                    let have = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    Plan::Start(if *of == source && have <= source { have } else { 0 })
+                }
+                None => plan(policy, source, target),
+            };
+            let offset = match planned {
                 Plan::Start(o) => o,
                 Plan::AlreadyComplete | Plan::Skip => return Ok(Outcome::Skipped),
                 Plan::Ask => return Ok(Outcome::Conflict(target.unwrap_or(0))),
@@ -627,21 +670,46 @@ fn run_job(c: &mut dyn Remote, job: &Job, queue: &SharedQueue, waker: &Waker, st
             if let Some(dir) = local.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| Error::Remote(format!("Could not create {}: {e}", dir.display())))?;
             }
+            // Replacing a file: into a partial file first, so that the old one
+            // stays whole until the new one is complete.
+            if let Ok(m) = std::fs::metadata(&local) {
+                if m.permissions().readonly() && (part.is_some() || offset == 0) {
+                    return Err(Error::Remote(format!("{} is read-only. It was not replaced.", local.display())));
+                }
+                if part.is_none() && offset == 0 {
+                    let name: String = local.file_name().unwrap_or_default().to_string_lossy().chars().take(100).collect();
+                    part = Some(local.with_file_name(format!(".{name}.{}.part", crate::sys::random_token(6))));
+                }
+            }
+            if let (Some(p), Some(j)) = (&part, queue.lock().get_mut(id)) {
+                j.part = Some((p.clone(), source));
+            }
+            let into = part.as_ref().unwrap_or(&local);
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(offset == 0)
-                .open(&local)
-                .map_err(|e| Error::Remote(format!("Could not write {}: {e}", local.display())))?;
+                .open(into)
+                .map_err(|e| Error::Remote(format!("Could not write {}: {e}", into.display())))?;
             if offset > 0 {
                 use std::io::{Seek, SeekFrom};
                 f.set_len(offset).and_then(|_| f.seek(SeekFrom::Start(offset)).map(|_| ()))
                     .map_err(|e| Error::Remote(format!("Could not write {}: {e}", local.display())))?;
             }
             progress(offset);
-            let got = offset + c.download(&job.remote, offset, &mut f, &mut progress)?;
-            // Some servers close the connection early and still say "done".
-            check_complete(got, source)?;
+            // A complete partial file only waits to replace the old one.
+            if offset == 0 || offset < source {
+                let got = offset + c.download(&job.remote, offset, &mut f, &mut progress)?;
+                // Some servers close the connection early and still say "done".
+                check_complete(got, source)?;
+            }
+            if let Some(p) = &part {
+                f.sync_all().map_err(|e| Error::Remote(format!("Could not write {}: {e}", p.display())))?;
+                drop(f);
+                std::fs::rename(p, &local).map_err(|e| {
+                    Error::Remote(format!("Could not replace {}: {e}. The old file is unchanged. Close it in other programs and click Retry.", local.display()))
+                })?;
+            }
             Ok(Outcome::Done)
         }
         Direction::Upload => {
@@ -765,6 +833,218 @@ mod tests {
         q.fail(a, &check_complete(40, 100).unwrap_err(), now);
         let j = q.get(a).unwrap();
         assert_eq!((&j.state, j.policy), (&State::Queued, Some(Policy::Resume)));
+    }
+
+    /// A server with one file whose connection breaks after `cut` bytes.
+    struct Fake {
+        data: Vec<u8>,
+        cut: usize,
+        offsets: Vec<u64>,
+    }
+
+    impl Remote for Fake {
+        fn pwd(&mut self) -> client::Result<String> {
+            Ok("/".into())
+        }
+        fn list(&mut self, _: &str) -> client::Result<Vec<crate::ftp::Entry>> {
+            Ok(Vec::new())
+        }
+        fn mkdir(&mut self, _: &str) -> client::Result<()> {
+            Ok(())
+        }
+        fn rmdir(&mut self, _: &str) -> client::Result<()> {
+            Ok(())
+        }
+        fn delete(&mut self, _: &str) -> client::Result<()> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> client::Result<()> {
+            Ok(())
+        }
+        fn size(&mut self, _: &str) -> client::Result<Option<u64>> {
+            Ok(Some(self.data.len() as u64))
+        }
+        fn mtime(&mut self, _: &str) -> client::Result<Option<i64>> {
+            Ok(None)
+        }
+        fn download(&mut self, _: &str, offset: u64, out: &mut dyn std::io::Write, progress: client::Progress) -> client::Result<u64> {
+            self.offsets.push(offset);
+            let end = self.cut.min(self.data.len());
+            let from = offset as usize;
+            for (i, b) in self.data[from..end].iter().enumerate() {
+                out.write_all(&[*b])?;
+                if !progress(offset + i as u64 + 1) {
+                    return Err(Error::Aborted);
+                }
+            }
+            if end < self.data.len() {
+                return Err(Error::Net("The connection was lost.".into()));
+            }
+            Ok((end - from) as u64)
+        }
+        fn upload(&mut self, _: &str, _: u64, _: &mut dyn std::io::Read, _: client::Progress) -> client::Result<u64> {
+            Ok(0)
+        }
+        fn chmod(&mut self, _: &str, _: u32) -> client::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "fake".into()
+        }
+        fn noop(&mut self) -> client::Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+
+    /// One round of the worker for `id`.
+    fn round(c: &mut Fake, queue: &SharedQueue, id: u64) {
+        queue.lock().start(id, Instant::now());
+        let job = queue.lock().get(id).cloned().unwrap();
+        let waker: Waker = Arc::new(|| {});
+        let result = run_job(c, &job, queue, &waker, &AtomicBool::new(false));
+        record(queue, &job, &result);
+    }
+
+    fn files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn an_overwriting_download_replaces_the_old_file_only_when_complete() {
+        let dir = std::env::temp_dir().join(format!("sf-queue-{}", crate::sys::random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("index.php");
+        std::fs::write(&local, "old").unwrap();
+        let mut c = Fake { data: b"the new content".to_vec(), cut: 7, offsets: Vec::new() };
+        let queue = new_shared();
+        let id = queue.lock().add(1, Direction::Download, local.clone(), "/index.php".into(), false, 15);
+        queue.lock().get_mut(id).unwrap().policy = Some(Policy::Overwrite);
+
+        // The connection breaks three times: the old file is still whole.
+        for _ in 0..MAX_ATTEMPTS {
+            round(&mut c, &queue, id);
+            assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        }
+        assert!(matches!(queue.lock().get(id).unwrap().state, State::Failed(_)));
+        // "Retry" continues where it stopped and then replaces the file.
+        c.cut = usize::MAX;
+        queue.lock().retry(id);
+        round(&mut c, &queue, id);
+        assert_eq!(queue.lock().get(id).unwrap().state, State::Done);
+        assert_eq!(std::fs::read(&local).unwrap(), b"the new content");
+        assert_eq!(c.offsets, vec![0, 7, 7, 7]);
+        assert_eq!(files(&dir), 1, "no partial file is left");
+
+        // Cancelled after a part arrived: the old file stays, the part goes.
+        std::fs::write(&local, "old").unwrap();
+        c.cut = 7;
+        let id = queue.lock().add(1, Direction::Download, local.clone(), "/index.php".into(), false, 15);
+        queue.lock().get_mut(id).unwrap().policy = Some(Policy::Overwrite);
+        round(&mut c, &queue, id);
+        queue.lock().cancel(id);
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        assert_eq!(files(&dir), 1);
+        // Started again after that, it begins at the start.
+        c.cut = usize::MAX;
+        c.offsets.clear();
+        queue.lock().retry(id);
+        round(&mut c, &queue, id);
+        assert_eq!((std::fs::read(&local).unwrap(), c.offsets.clone()), (b"the new content".to_vec(), vec![0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_in_use_is_replaced_on_retry_without_a_new_download() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("sf-queue2-{}", crate::sys::random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("a.txt");
+        std::fs::write(&local, "old").unwrap();
+        let mut c = Fake { data: b"new text".to_vec(), cut: usize::MAX, offsets: Vec::new() };
+        let queue = new_shared();
+        let id = queue.lock().add(1, Direction::Download, local.clone(), "/a.txt".into(), false, 8);
+        queue.lock().get_mut(id).unwrap().policy = Some(Policy::Overwrite);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&local).unwrap();
+        round(&mut c, &queue, id);
+        assert!(matches!(&queue.lock().get(id).unwrap().state, State::Failed(e) if e.contains("Could not replace")));
+        drop(held);
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        queue.lock().retry(id);
+        round(&mut c, &queue, id);
+        assert_eq!((std::fs::read(&local).unwrap(), c.offsets.len(), files(&dir)), (b"new text".to_vec(), 1, 1));
+
+        // The file on the server changed after the break: from the start.
+        c.cut = 3;
+        let id = queue.lock().add(1, Direction::Download, local.clone(), "/a.txt".into(), false, 8);
+        queue.lock().get_mut(id).unwrap().policy = Some(Policy::Overwrite);
+        round(&mut c, &queue, id);
+        c.data = b"a longer text".to_vec();
+        c.cut = usize::MAX;
+        c.offsets.clear();
+        round(&mut c, &queue, id);
+        assert_eq!((std::fs::read(&local).unwrap(), c.offsets.clone()), (b"a longer text".to_vec(), vec![0]));
+
+        // A read-only file is refused before anything is downloaded.
+        let mut perm = std::fs::metadata(&local).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&local, perm.clone()).unwrap();
+        c.offsets.clear();
+        let id = queue.lock().add(1, Direction::Download, local.clone(), "/a.txt".into(), false, 8);
+        queue.lock().get_mut(id).unwrap().policy = Some(Policy::Overwrite);
+        round(&mut c, &queue, id);
+        assert!(matches!(&queue.lock().get(id).unwrap().state, State::Failed(e) if e.contains("read-only")));
+        assert!(c.offsets.is_empty() && files(&dir) == 1);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&local, perm).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way: worker, FTP client and a server on this PC.
+    #[test]
+    fn overwriting_download_from_a_local_ftp_server() {
+        use crate::ftp::server::{FtpServer, ServerConfig};
+        let dir = std::env::temp_dir().join(format!("sf-queue3-{}", crate::sys::random_token(8)));
+        let (served, here) = (dir.join("served"), dir.join("here"));
+        std::fs::create_dir_all(&served).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(served.join("big.bin"), &data).unwrap();
+        std::fs::write(here.join("big.bin"), "old").unwrap();
+        let mut server = FtpServer::start(ServerConfig {
+            root: served,
+            user: "tester".into(),
+            password: "Inv3nted-Pass".into(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+        })
+        .unwrap();
+        let params = ConnectParams {
+            protocol: crate::ftp::Protocol::Ftp,
+            host: "127.0.0.1".into(),
+            port: server.addr().port(),
+            user: "tester".into(),
+            password: "Inv3nted-Pass".into(),
+            passive: true,
+            timeout_secs: 10,
+            ..ConnectParams::default()
+        };
+        let trust = TrustSource { known: Arc::default(), once: Arc::default() };
+        let queue = new_shared();
+        let id = queue.lock().add(1, Direction::Download, here.join("big.bin"), "/big.bin".into(), false, data.len() as u64);
+        queue.lock().get_mut(id).unwrap().policy = Some(Policy::Overwrite);
+        let mut worker = TransferWorker::spawn(1, params, trust, queue.clone(), Arc::new(|| {}));
+        let start = Instant::now();
+        while !queue.lock().get(id).unwrap().finished() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(queue.lock().get(id).unwrap().state, State::Done);
+        assert!(std::fs::read(here.join("big.bin")).unwrap() == data);
+        assert_eq!(files(&here), 1);
+        worker.stop();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

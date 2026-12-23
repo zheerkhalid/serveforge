@@ -6,6 +6,7 @@
 //! lives in [`Settings::root`], which defaults to the same folder and can be
 //! moved, for example to `D:\ServeForge`.
 
+use crate::db::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -152,8 +153,10 @@ pub struct Settings {
     pub lan_access: bool,
     /// php-cgi processes per PHP version.
     pub php_workers: u32,
-    /// MariaDB / MySQL root password, DPAPI-sealed (empty = no password).
+    /// MariaDB root password, DPAPI-sealed (empty = no password). Up to 1.2.0 it was MySQL's too.
     pub db_root_password: String,
+    /// MySQL root password, sealed. None only in files of 1.2.0 and older: then it is the one above.
+    pub mysql_root_password: Option<String>,
     /// PostgreSQL `postgres` password, DPAPI-sealed (empty = trust on 127.0.0.1).
     pub pg_password: String,
     /// phpMyAdmin and Adminer log in by themselves.
@@ -194,6 +197,7 @@ impl Default for Settings {
             lan_access: false,
             php_workers: 4,
             db_root_password: String::new(),
+            mysql_root_password: None,
             pg_password: String::new(),
             db_auto_login: true,
             backups: BackupSchedule::default(),
@@ -232,18 +236,40 @@ pub fn portable_dir() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = crate::util::load_json(&dir.join("serveforge.json"));
-        s.sanitize();
-        s
+        Settings::read(dir).ok().flatten().unwrap_or_else(|| {
+            let mut s = Settings::default();
+            s.sanitize();
+            s
+        })
     }
 
+    pub fn file(dir: &Path) -> PathBuf {
+        dir.join("serveforge.json")
+    }
+
+    /// The saved settings; None when there are none (or they are damaged).
+    pub fn read(dir: &Path) -> Result<Option<Settings>, String> {
+        let s: Option<Settings> = crate::util::read_json(&Settings::file(dir))?;
+        Ok(s.map(|mut s| {
+            s.sanitize();
+            s
+        }))
+    }
+
+    /// Replaces the whole file. To change something, use [`Settings::update`].
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let _lock = crate::util::lock_file(&Settings::file(dir))?;
+        self.write(dir)
+    }
+
+    fn write(&self, dir: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        crate::util::write_atomic(&dir.join("serveforge.json"), json.as_bytes()).map_err(|e| format!("Could not save settings: {e}"))
+        crate::util::write_atomic(&Settings::file(dir), json.as_bytes()).map_err(|e| format!("Could not save settings: {e}"))
     }
 
     /// Brings hand-edited values back into range.
     pub fn sanitize(&mut self) {
+        self.mysql_root_password.get_or_insert_with(|| self.db_root_password.clone());
         self.php_workers = self.php_workers.clamp(1, 16);
         self.backups.every_hours = self.backups.every_hours.clamp(1, 168);
         self.backups.keep = self.backups.keep.clamp(1, 100);
@@ -293,14 +319,54 @@ impl Settings {
         self.active.get(id).map(|s| s.as_str()).filter(|s| !s.is_empty())
     }
 
-    /// The MariaDB/MySQL root password (decrypted).
-    pub fn db_password(&self) -> String {
-        crate::sys::unseal(&self.db_root_password).unwrap_or_default()
+    /// The stored administrator password of a database server, still sealed.
+    pub fn sealed_password(&self, engine: Engine) -> &str {
+        match engine {
+            Engine::Postgres => &self.pg_password,
+            Engine::MariaDb => &self.db_root_password,
+            Engine::MySql => self.mysql_root_password.as_ref().unwrap_or(&self.db_root_password),
+        }
     }
 
-    /// The PostgreSQL password (decrypted).
-    pub fn postgres_password(&self) -> String {
-        crate::sys::unseal(&self.pg_password).unwrap_or_default()
+    pub fn set_sealed_password(&mut self, engine: Engine, sealed: String) {
+        // From here on the two are separate.
+        self.mysql_root_password.get_or_insert_with(|| self.db_root_password.clone());
+        match engine {
+            Engine::Postgres => self.pg_password = sealed,
+            Engine::MariaDb => self.db_root_password = sealed,
+            Engine::MySql => self.mysql_root_password = Some(sealed),
+        }
+    }
+
+    /// The administrator password of a database server (decrypted).
+    pub fn password(&self, engine: Engine) -> String {
+        crate::sys::unseal(self.sealed_password(engine)).unwrap_or_default()
+    }
+
+    /// Changes the saved settings: reads them as they are now, applies only
+    /// `change` and saves, while no other ServeForge can do the same.
+    pub fn update(dir: &Path, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        let _lock = crate::util::lock_file(&Settings::file(dir))?;
+        let mut s = Settings::read(dir)?.unwrap_or_default();
+        s.sanitize();
+        change(&mut s);
+        s.sanitize();
+        s.write(dir)?;
+        Ok(s)
+    }
+
+    /// Saves what this program changed since `base` (the settings as it last
+    /// read or saved them) and keeps everything another program changed.
+    pub fn save_changes(&self, base: &Settings, dir: &Path) -> Result<Settings, String> {
+        let _lock = crate::util::lock_file(&Settings::file(dir))?;
+        let mut s = match Settings::read(dir)? {
+            Some(disk) => crate::util::merge(base, self, &disk),
+            // Deleted or damaged: ours are the only ones left.
+            None => self.clone(),
+        };
+        s.sanitize();
+        s.write(dir)?;
+        Ok(s)
     }
 }
 
@@ -320,6 +386,52 @@ mod tests {
         assert_eq!(back.active_version("php"), Some("8.3.14"));
         assert_eq!(back.root_dir(&dir), dir);
         assert_eq!(back.www_dir(&dir), dir.join("www"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_from_two_programs_at_once_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("sf-settings2-{}", crate::sys::random_token(8)));
+        Settings::default().save(&dir).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        Settings::update(&dir, |s| {
+                            s.active.insert(format!("c{w}-{i}"), "1".into());
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(Settings::load(&dir).active.len(), 40);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mariadb_and_mysql_have_their_own_password() {
+        let dir = std::env::temp_dir().join(format!("sf-settings3-{}", crate::sys::random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The file of an earlier version has one password for both.
+        let old = serde_json::json!({ "db_root_password": crate::sys::seal("shared").unwrap() });
+        std::fs::write(dir.join("serveforge.json"), old.to_string()).unwrap();
+        let s = Settings::load(&dir);
+        assert_eq!((s.password(Engine::MariaDb), s.password(Engine::MySql)), ("shared".into(), "shared".into()));
+
+        // Changing one leaves the other alone, also after saving and loading.
+        let s = Settings::update(&dir, |s| s.set_sealed_password(Engine::MySql, crate::sys::seal("only mysql").unwrap())).unwrap();
+        assert_eq!((s.password(Engine::MariaDb), s.password(Engine::MySql)), ("shared".into(), "only mysql".into()));
+        Settings::update(&dir, |s| s.set_sealed_password(Engine::MariaDb, crate::sys::seal("only mariadb").unwrap())).unwrap();
+        let s = Settings::load(&dir);
+        assert_eq!((s.password(Engine::MariaDb), s.password(Engine::MySql)), ("only mariadb".into(), "only mysql".into()));
+
+        // "No password" is a choice too, not a reason to take the other one's.
+        Settings::update(&dir, |s| s.set_sealed_password(Engine::MySql, String::new())).unwrap();
+        let s = Settings::load(&dir);
+        assert_eq!((s.password(Engine::MariaDb), s.password(Engine::MySql)), ("only mariadb".into(), String::new()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
