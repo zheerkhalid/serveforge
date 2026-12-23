@@ -53,6 +53,10 @@ pub struct Record {
     pub exe: String,
     pub started: i64,
     pub ports: Vec<u16>,
+    /// The data folder of a database, so that it can be stopped after its
+    /// version was switched.
+    #[serde(default)]
+    pub data: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,20 +120,11 @@ pub fn services(plan: &Plan, own_exe: &Path) -> Vec<Service> {
             WebServer::Apache => dir.join("bin").join("httpd.exe"),
             WebServer::Nginx => dir.join("nginx.exe"),
         };
-        let ports = if secondary {
-            vec![s.ports.http_internal]
-        } else {
-            let mut v = vec![s.ports.http];
-            if plan.any_https() {
-                v.push(s.ports.https);
-            }
-            for site in &plan.sites {
-                if let (Some(p), true) = (site.site.options.share_port, site.server == server) {
-                    v.push(p);
-                }
-            }
-            v
-        };
+        let mut ports = if secondary { vec![s.ports.http_internal] } else { vec![s.ports.http] };
+        if !secondary && plan.any_https() {
+            ports.push(s.ports.https);
+        }
+        ports.extend(plan.sites.iter().filter(|site| site.server == server).filter_map(|site| site.site.options.share_port));
         Some(Service {
             id: server.id().to_string(),
             label: if secondary {
@@ -241,8 +236,7 @@ pub fn load_record(layout: &Layout, id: &str) -> Option<Record> {
 }
 
 fn save_record(layout: &Layout, id: &str, r: &Record) {
-    let _ = std::fs::create_dir_all(layout.run());
-    let _ = std::fs::write(record_path(layout, id), serde_json::to_string_pretty(r).unwrap_or_default());
+    let _ = crate::util::write_atomic(&record_path(layout, id), serde_json::to_string_pretty(r).unwrap_or_default().as_bytes());
 }
 
 fn clear_record(layout: &Layout, id: &str) {
@@ -378,13 +372,29 @@ fn path_with(dir: &Path) -> String {
 
 /// Runs a helper program to the end and returns its output (stdout + stderr).
 pub fn run_tool(exe: &Path, args: &[String], cwd: &Path, env: &[(String, String)], timeout: Duration) -> Result<(bool, String), String> {
+    run_tool_with(exe, args, cwd, env, timeout, None)
+}
+
+/// [`run_tool`] with a file as the program's standard input.
+pub fn run_tool_with(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    input: Option<&Path>,
+) -> Result<(bool, String), String> {
+    let stdin = match input {
+        Some(f) => Stdio::from(std::fs::File::open(f).map_err(|e| format!("Could not read a temporary file: {e}"))?),
+        None => Stdio::null(),
+    };
     // Output goes to a file, not a pipe: tools such as pg_ctl start servers that
     // inherit their output handles, and a pipe would then never reach its end.
     let out_file = std::env::temp_dir().join(format!("serveforge-tool-{}-{}.txt", std::process::id(), sys::random_token(8)));
     let f = std::fs::File::create(&out_file).map_err(|e| format!("Could not create a temporary file: {e}"))?;
     let f2 = f.try_clone().map_err(|e| e.to_string())?;
     let mut c = sys::hidden_command(exe);
-    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(f).stderr(f2);
+    c.args(args).current_dir(cwd).stdin(stdin).stdout(f).stderr(f2);
     for (k, v) in env {
         c.env(k, v);
     }
@@ -430,9 +440,10 @@ fn check_ports(layout: &Layout, svc: &Service) -> Result<(), StartError> {
                 continue;
             }
         }
-        // A leftover of the stack's own programs (not any other program): end it.
-        if stack_owner(layout, port) == Some(pid) && pid != std::process::id() {
-            sys::terminate_tree(pid);
+        // A leftover of this service itself (never another service, and never
+        // a program that is not the stack's): end it.
+        if leftover(layout, svc, port) == Some(pid) {
+            end_leftover(svc, pid);
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_secs(5) && !sys::port_free(port) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -459,6 +470,11 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
             svc.exe.display()
         )));
     }
+    // Some of its processes are gone: end the rest, or they would keep their
+    // ports and drop out of the record.
+    if state(layout, &svc.id).is_running() {
+        stop_recorded(ctx, svc).map_err(StartError::Failed)?;
+    }
     check_ports(layout, svc)?;
     let fail = |m: String| StartError::Failed(m);
     let mut pids = Vec::new();
@@ -479,7 +495,13 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
                     ("PATH".to_string(), path_with(&pool.dir)),
                     ("PHPRC".to_string(), ini.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
                 ];
-                pids.push(spawn(layout, &svc.id, &svc.exe, &args, &pool.dir, &env).map_err(fail)?);
+                match spawn(layout, &svc.id, &svc.exe, &args, &pool.dir, &env) {
+                    Ok(pid) => pids.push(pid),
+                    Err(e) => {
+                        pids.iter().for_each(|p| sys::terminate_tree(*p));
+                        return Err(fail(e));
+                    }
+                }
             }
         }
         Kind::Web { server: WebServer::Apache, .. } => {
@@ -511,30 +533,35 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
             if svc.kind == Kind::MySql {
                 plan.settings.ports.mysql = mysql_port(&ctx.plan.settings);
             }
-            let mut reg = crate::generated::Registry::open(&layout.etc());
-            let _ = reg.write(&ini, &stack::mysql_ini(&plan, engine, &svc.dir, &data));
-            let _ = reg.save();
+            {
+                let mut reg = crate::generated::Registry::edit(&layout.etc());
+                let _ = reg.write(&ini, &stack::mysql_ini(&plan, engine, &svc.dir, &data));
+                let _ = reg.save();
+            }
+            set_aside_unfinished(&data).map_err(fail)?;
             if !data.join("mysql").exists() {
                 match previous_data_dir(layout, &svc.kind, &svc.version) {
                     // A newer version: start from a copy of the older version's
                     // data (the original stays as it was, so switching back works).
                     Some(old) => {
-                        copy_dir(&old, &data).map_err(|e| {
-                            let _ = std::fs::remove_dir_all(&data);
-                            fail(format!("Could not copy the databases of {} to {}: {e}", old.display(), data.display()))
-                        })?;
-                        upgraded = true;
+                        copy_data(&old, &data)
+                            .map_err(|e| fail(format!("Could not copy the databases of {} to {}: {e}", old.display(), data.display())))?;
+                        if svc.kind == Kind::MariaDb {
+                            let _ = std::fs::write(beside(&data, "upgrade"), "");
+                        }
                     }
-                    None => init_mysql(svc, &ini, &data, &ctx.secrets.db_password).map_err(fail)?,
+                    None => init_data(&data, || init_mysql(svc, &ini, &data, &ctx.secrets.db_password)).map_err(fail)?,
                 }
             }
+            upgraded = beside(&data, "upgrade").exists();
             let args = vec![format!("--defaults-file={}", ini.display())];
             pids.push(spawn(layout, &svc.id, &svc.exe, &args, &svc.dir, &[]).map_err(fail)?);
         }
         Kind::Postgres => {
             let data = data_dir(layout, &svc.kind, &svc.version);
+            set_aside_unfinished(&data).map_err(fail)?;
             if !data.join("PG_VERSION").exists() {
-                init_postgres(svc, &data, &ctx.secrets.pg_password, layout).map_err(fail)?;
+                init_data(&data, || init_postgres(svc, &data, &ctx.secrets.pg_password, layout)).map_err(fail)?;
             }
             let pid = start_postgres(layout, svc, &data, ctx.plan.settings.ports.postgres).map_err(fail)?;
             pids.push(pid);
@@ -566,6 +593,11 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
         exe: svc.exe.to_string_lossy().to_string(),
         started: sys::now_unix(),
         ports: svc.ports.clone(),
+        data: if is_database(&svc.kind) {
+            data_dir(layout, &svc.kind, &svc.version).to_string_lossy().to_string()
+        } else {
+            String::new()
+        },
     };
     save_record(layout, &svc.id, &rec);
     // Wait until every port answers, or the process dies.
@@ -583,7 +615,10 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
                 let tool = find_exe(&bin, &["mariadb-upgrade.exe", "mysql_upgrade.exe"]);
                 let port = svc.ports.first().copied().unwrap_or(3306);
                 let (args, _tmp) = mysql_client_args(&ctx.plan.settings, layout, port, &ctx.secrets.db_password);
-                let _ = run_tool(&tool, &args, &bin, &[], Duration::from_secs(600));
+                // Kept for the next start when it does not work now.
+                if run_tool(&tool, &args, &bin, &[], Duration::from_secs(600)).is_ok_and(|r| r.0) {
+                    let _ = std::fs::remove_file(beside(&data_dir(layout, &svc.kind, &svc.version), "upgrade"));
+                }
             }
             return Ok(pids);
         }
@@ -619,6 +654,71 @@ pub fn start(ctx: &Ctx, svc: &Service) -> Result<Vec<u32>, StartError> {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+/// A file or folder next to a data folder: `data\mariadb-11.4.upgrade`.
+fn beside(data: &Path, what: &str) -> PathBuf {
+    let name = data.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    data.with_file_name(format!("{name}.{what}"))
+}
+
+/// Runs the first set-up of a data folder. A note next to it says that it is
+/// not finished; a set-up that fails leaves no half-made folder.
+fn init_data(data: &Path, init: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let note = beside(data, "unfinished");
+    // The user's own files in there are never removed.
+    let was_empty = std::fs::read_dir(data).map(|mut d| d.next().is_none()).unwrap_or(true);
+    if let Some(p) = data.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if was_empty {
+        std::fs::write(&note, "").map_err(|e| format!("Could not write {}: {e}", note.display()))?;
+    }
+    let r = init();
+    if r.is_err() && was_empty {
+        let _ = std::fs::remove_dir_all(data);
+        if data.exists() {
+            // Something still holds it: the note stays for the next start.
+            return r;
+        }
+    }
+    let _ = std::fs::remove_file(&note);
+    r
+}
+
+/// A data folder whose first set-up was cut short (ServeForge or Windows was
+/// ended) holds no databases, but the engine would refuse to start with it
+/// for ever. It is moved out of the way, not deleted.
+fn set_aside_unfinished(data: &Path) -> Result<(), String> {
+    let note = beside(data, "unfinished");
+    if !note.exists() {
+        return Ok(());
+    }
+    if data.exists() {
+        let to = beside(data, &format!("unfinished-{}", crate::util::stamp_now()));
+        std::fs::rename(data, &to)
+            .map_err(|e| format!("The set-up of {} was interrupted earlier and the folder cannot be moved away: {e}", data.display()))?;
+    }
+    let _ = std::fs::remove_file(&note);
+    Ok(())
+}
+
+/// Copies a data folder under another name first, so that a copy that was cut
+/// short is never taken for the databases.
+fn copy_data(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = beside(to, "copying");
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    let r = copy_dir(from, &tmp).and_then(|_| {
+        // An empty folder may be there already.
+        let _ = std::fs::remove_dir(to);
+        std::fs::rename(&tmp, to)
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    r
 }
 
 fn init_mysql(svc: &Service, ini: &Path, data: &Path, password: &str) -> Result<(), String> {
@@ -717,16 +817,14 @@ pub fn stop(ctx: &Ctx, svc: &Service) -> Result<(), String> {
     let layout = &ctx.plan.layout;
     let mut swept = false;
     for port in &svc.ports {
-        if let Some(pid) = stack_owner(layout, *port) {
-            if pid != std::process::id() && !matches!(svc.kind, Kind::Mail) {
-                sys::terminate_tree(pid);
-                swept = true;
-            }
+        if let Some(pid) = leftover(layout, svc, *port) {
+            end_leftover(svc, pid);
+            swept = true;
         }
     }
     if swept {
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(5) && svc.ports.iter().any(|p| stack_owner(layout, *p).is_some()) {
+        while t0.elapsed() < Duration::from_secs(5) && svc.ports.iter().any(|p| leftover(layout, svc, *p).is_some()) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -743,6 +841,9 @@ fn stop_recorded(ctx: &Ctx, svc: &Service) -> Result<(), String> {
         clear_record(layout, &svc.id);
         return Ok(());
     }
+    // The version may have been switched since it was started: the running
+    // server is the one in the record.
+    let ran_dir = Path::new(&rec.exe).parent().map(Path::to_path_buf).unwrap_or_default();
     let polite = match &svc.kind {
         Kind::Web { server: WebServer::Apache, .. } => {
             ours.iter().all(|p| sys::signal_event(&format!("ap{p}_shutdown")))
@@ -755,13 +856,19 @@ fn stop_recorded(ctx: &Ctx, svc: &Service) -> Result<(), String> {
                 .unwrap_or(false)
         }
         Kind::Postgres => {
-            let data = data_dir(layout, &svc.kind, &svc.version);
-            let bin = svc.dir.join("bin");
+            let data = if rec.data.is_empty() { data_dir(layout, &svc.kind, &svc.version) } else { PathBuf::from(&rec.data) };
+            let bin = ran_dir;
             run_tool(&bin.join("pg_ctl.exe"), &["stop".into(), "-D".into(), data.to_string_lossy().to_string(), "-m".into(), "fast".into(), "-w".into(), "-t".into(), "90".into()], &bin, &[], Duration::from_secs(100))
                 .map(|r| r.0)
                 .unwrap_or(false)
         }
-        Kind::MariaDb | Kind::MySql => mysql_admin(ctx, svc, &["shutdown".into()]).is_ok(),
+        // The event works without a password (it may have been changed
+        // outside ServeForge).
+        Kind::MariaDb | Kind::MySql => {
+            let port = rec.ports.first().or(svc.ports.first()).copied().unwrap_or(3306);
+            mysql_admin(ctx, svc, port, &["shutdown".into()]).is_ok() || ours.iter().all(|p| mysql_shutdown_event(*p))
+        }
+        Kind::Redis => redis_shutdown(rec.ports.first().or(svc.ports.first()).copied().unwrap_or(6379)),
         _ => false,
     };
     let wait = polite_wait(&svc.kind, polite);
@@ -814,7 +921,8 @@ pub fn previous_data_dir(layout: &Layout, kind: &Kind, version: &str) -> Option<
             let name = e.file_name().to_string_lossy().to_string();
             let v = name.strip_prefix(prefix)?.to_string();
             let older = crate::catalog::cmp_versions(&v, &current) == std::cmp::Ordering::Less;
-            (older && e.path().join("mysql").is_dir()).then(|| (v, e.path()))
+            let whole = v.chars().all(|c| c.is_ascii_digit() || c == '.') && !beside(&e.path(), "unfinished").exists();
+            (older && whole && e.path().join("mysql").is_dir()).then(|| (v, e.path()))
         })
         .max_by(|a, b| crate::catalog::cmp_versions(&a.0, &b.0))
         .map(|(_, p)| p)
@@ -848,6 +956,73 @@ fn stack_owner(layout: &Layout, port: u16) -> Option<u32> {
     let bin = layout.bin();
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     lower(&path).starts_with(&lower(&bin)).then_some(pid)
+}
+
+/// The process that holds a port of this service without being in its record,
+/// if it is this service's own program (same component) and no other service
+/// is known to run it.
+fn leftover(layout: &Layout, svc: &Service, port: u16) -> Option<u32> {
+    if svc.dir.as_os_str().is_empty() {
+        return None;
+    }
+    let pid = stack_owner(layout, port).filter(|p| *p != std::process::id())?;
+    let same = component_of(layout, &sys::process_path(pid)?) == component_of(layout, &svc.exe);
+    (same && !recorded_elsewhere(layout, &svc.id, pid)).then_some(pid)
+}
+
+/// The first folder below `bin`: `apache`, `php`, `mariadb`...
+fn component_of(layout: &Layout, exe: &Path) -> Option<String> {
+    let bin = format!("{}\\", layout.bin().to_string_lossy().to_lowercase());
+    let exe = exe.to_string_lossy().to_lowercase();
+    exe.strip_prefix(&bin)?.split('\\').next().map(str::to_string)
+}
+
+/// Does the record of another service hold this process (or its parent)?
+fn recorded_elsewhere(layout: &Layout, id: &str, pid: u32) -> bool {
+    let list = sys::process_list();
+    std::fs::read_dir(layout.run())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_string))
+        .filter(|other| other != id)
+        .flat_map(|other| state(layout, &other).pids().to_vec())
+        .any(|p| p == pid || sys::descendants(p, &list).contains(&pid))
+}
+
+/// Ends a leftover; a database is asked to shut down first.
+fn end_leftover(svc: &Service, pid: u32) {
+    let asked = match svc.kind {
+        Kind::MariaDb | Kind::MySql => mysql_shutdown_event(pid),
+        Kind::Redis => svc.ports.first().is_some_and(|p| redis_shutdown(*p)),
+        _ => false,
+    };
+    let (wait, t0) = (polite_wait(&svc.kind, asked), Instant::now());
+    while t0.elapsed() < wait && sys::process_alive(pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if sys::process_alive(pid) {
+        sys::terminate_tree(pid);
+    }
+}
+
+/// MariaDB and MySQL on Windows shut down cleanly when this event is set.
+fn mysql_shutdown_event(pid: u32) -> bool {
+    sys::signal_event(&format!("MySQLShutdown{pid}"))
+}
+
+/// Asks Redis to save its data and end. True when it did not refuse.
+fn redis_shutdown(port: u16) -> bool {
+    use std::io::Write;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+    if s.write_all(b"SHUTDOWN SAVE\r\n").is_err() {
+        return false;
+    }
+    // It closes the connection when it ends; an answer is an error message.
+    let mut buf = [0u8; 1];
+    !matches!(s.read(&mut buf), Ok(n) if n > 0)
 }
 
 /// Reloads the configuration without dropping connections (web servers only).
@@ -900,10 +1075,9 @@ impl Drop for TempFile {
     }
 }
 
-fn mysql_admin(ctx: &Ctx, svc: &Service, cmd: &[String]) -> Result<String, String> {
+fn mysql_admin(ctx: &Ctx, svc: &Service, port: u16, cmd: &[String]) -> Result<String, String> {
     let bin = svc.dir.join("bin");
     let tool = find_exe(&bin, &["mariadb-admin.exe", "mysqladmin.exe"]);
-    let port = svc.ports.first().copied().unwrap_or(3306);
     let (mut args, _tmp) = mysql_client_args(&ctx.plan.settings, &ctx.plan.layout, port, &ctx.secrets.db_password);
     args.extend(cmd.iter().cloned());
     let (ok, out) = run_tool(&tool, &args, &bin, &[], Duration::from_secs(30))?;
@@ -997,7 +1171,7 @@ pub fn stop_databases_for_session_end(plan: &Plan, own_exe: &Path) -> Vec<String
     let all = services(plan, own_exe);
     let running: Vec<&Service> = all
         .iter()
-        .filter(|s| is_database(&s.kind) && state(&plan.layout, &s.id).is_running())
+        .filter(|s| (is_database(&s.kind) || s.kind == Kind::Redis) && state(&plan.layout, &s.id).is_running())
         .collect();
     stop_many(&ctx, &running).into_iter().map(|(id, _)| id).collect()
 }
@@ -1025,7 +1199,7 @@ mod tests {
         layout.ensure().unwrap();
         // A record that points at a process that is not ours is never stopped.
         let me = std::process::id();
-        save_record(&layout, "mariadb", &Record { pids: vec![me], exe: "C:\\other\\mariadbd.exe".into(), started: 1, ports: vec![] });
+        save_record(&layout, "mariadb", &Record { pids: vec![me], exe: "C:\\other\\mariadbd.exe".into(), started: 1, ports: vec![], ..Default::default() });
         let plan = Plan::build(&layout, &Settings::default());
         let stopped = stop_databases_for_session_end(&plan, Path::new("C:\\x\\ServeForge.exe"));
         assert!(stopped.is_empty());
@@ -1060,6 +1234,67 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_first_setup_does_not_block_later_starts() {
+        let d = std::env::temp_dir().join(format!("sf-svc-init-{}", sys::random_token(8)));
+        let data = d.join("data").join("mysql-8.4");
+        // Fails halfway: nothing is left.
+        let r = init_data(&data, || {
+            std::fs::create_dir_all(data.join("mysql")).unwrap();
+            Err("no space".into())
+        });
+        assert!(r.is_err() && !data.exists() && !beside(&data, "unfinished").exists());
+        // Cut off halfway: moved away at the next start, and never used as "older data".
+        std::fs::create_dir_all(data.join("mysql")).unwrap();
+        std::fs::write(beside(&data, "unfinished"), "").unwrap();
+        let layout = Layout::new(&d, d.join("www"));
+        assert_eq!(previous_data_dir(&layout, &Kind::MySql, "9.1.0"), None);
+        set_aside_unfinished(&data).unwrap();
+        assert!(!data.exists());
+        assert_eq!(previous_data_dir(&layout, &Kind::MySql, "9.1.0"), None);
+        // A set-up that works leaves the folder alone from then on.
+        init_data(&data, || std::fs::create_dir_all(data.join("mysql")).map_err(|e| e.to_string())).unwrap();
+        set_aside_unfinished(&data).unwrap();
+        assert!(data.join("mysql").exists());
+        assert_eq!(previous_data_dir(&layout, &Kind::MySql, "9.1.0"), Some(data.clone()));
+        // Files that were there before the set-up survive its failure.
+        let own = d.join("data").join("postgres-17");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("mine.txt"), "x").unwrap();
+        assert!(init_data(&own, || Err("not empty".into())).is_err());
+        assert!(own.join("mine.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_program_of_another_service_is_never_a_leftover() {
+        let layout = Layout::new("D:\\sf", "D:\\sf\\www");
+        let c = |p: &str| component_of(&layout, Path::new(p));
+        assert_eq!(c("d:\\SF\\bin\\MariaDB\\11.4.5\\bin\\mariadbd.exe").as_deref(), Some("mariadb"));
+        assert_ne!(c("D:\\sf\\bin\\mysql\\8.4.3\\bin\\mysqld.exe"), c("D:\\sf\\bin\\mariadb\\11.4.5\\bin\\mariadbd.exe"));
+        assert_eq!(c("D:\\sf\\binary\\x.exe"), None);
+        assert_eq!(c("C:\\laragon\\bin\\mysql\\bin\\mysqld.exe"), None);
+    }
+
+    #[test]
+    fn redis_is_asked_to_save() {
+        let answer = |reply: &'static [u8]| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let t = std::thread::spawn(move || {
+                use std::io::Write;
+                let (mut s, _) = l.accept().unwrap();
+                let mut b = [0u8; 64];
+                let n = s.read(&mut b).unwrap();
+                s.write_all(reply).unwrap();
+                b[..n].to_vec()
+            });
+            (redis_shutdown(port), t.join().unwrap())
+        };
+        assert_eq!(answer(b""), (true, b"SHUTDOWN SAVE\r\n".to_vec()));
+        assert!(!answer(b"-NOAUTH Authentication required.\r\n").0);
+    }
+
+    #[test]
     fn databases_get_time_to_shut_down() {
         assert!(polite_wait(&Kind::MariaDb, true) >= Duration::from_secs(60));
         assert!(polite_wait(&Kind::Postgres, true) >= Duration::from_secs(60));
@@ -1077,13 +1312,13 @@ mod tests {
         // Our own test process, recorded with the right program: running.
         let me = std::process::id();
         let exe = sys::process_path(me).unwrap().to_string_lossy().to_string();
-        save_record(&layout, "x", &Record { pids: vec![me], exe: exe.clone(), started: 1, ports: vec![] });
+        save_record(&layout, "x", &Record { pids: vec![me], exe: exe.clone(), started: 1, ports: vec![], ..Default::default() });
         assert!(state(&layout, "x").is_running());
         // The same PID recorded with another program: not ours, never touched.
-        save_record(&layout, "y", &Record { pids: vec![me], exe: "C:\\other\\httpd.exe".into(), started: 1, ports: vec![] });
+        save_record(&layout, "y", &Record { pids: vec![me], exe: "C:\\other\\httpd.exe".into(), started: 1, ports: vec![], ..Default::default() });
         assert_eq!(state(&layout, "y"), State::Stopped);
         // A dead PID: stopped.
-        save_record(&layout, "z", &Record { pids: vec![0xFFFF_FFF0], exe, started: 1, ports: vec![] });
+        save_record(&layout, "z", &Record { pids: vec![0xFFFF_FFF0], exe, started: 1, ports: vec![], ..Default::default() });
         assert_eq!(state(&layout, "z"), State::Stopped);
         let _ = std::fs::remove_dir_all(&d);
     }

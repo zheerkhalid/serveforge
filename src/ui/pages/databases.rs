@@ -377,7 +377,12 @@ impl DatabasesPage {
         if let Some(r) = done {
             let a = self.action.take().expect("action");
             match r {
-                Err(e) => sh.toast(format!("{} failed: {e}", a.label), true),
+                Err(e) => {
+                    sh.toast(format!("{} failed: {e}", a.label), true);
+                    if matches!(a.after, After::Backups) {
+                        self.load_backups(ctx, sh, engine);
+                    }
+                }
                 Ok(msg) => {
                     match a.after {
                         After::Databases => self.load_databases(ctx, sh, engine),
@@ -1280,7 +1285,10 @@ impl DatabasesPage {
             let keep = sh.settings.backups.keep;
             let stamp = crate::util::stamp_now();
             self.act(&ctx, sh, engine, "Backup", After::Backups, move |c| {
-                let files = db::backup_all(&layout, c, keep, &stamp)?;
+                let (files, failed) = db::backup_all(&layout, c, keep, &stamp)?;
+                if !failed.is_empty() {
+                    return Err(format!("{} (Databases backed up: {})", failed.join("\n"), files.len()));
+                }
                 Ok(match files.len() {
                     0 => "There are no user databases to back up.".to_string(),
                     1 => "Backed up 1 database.".to_string(),
@@ -1383,8 +1391,15 @@ impl DatabasesPage {
     }
 
     /// Modal dialogs; called every frame after the page.
+    /// Whether an import or export is running.
+    pub fn is_moving(&self) -> bool {
+        self.moving.is_some()
+    }
+
     pub fn dialogs(&mut self, ctx: &egui::Context, sh: &mut Shared, ctl: &mut Controller) {
-        let _ = ctl;
+        // Also while another page is open: a changed password must be stored
+        // before the settings are saved again.
+        self.poll_tasks(ctx, sh, ctl);
         if let Some(engine) = self.engine {
             self.dialogs_ui(ctx, sh, engine);
         }
@@ -1538,7 +1553,7 @@ pub fn db_name_from_file(path: &str) -> String {
 
 /// "shop-20261201-030000" -> ("shop", "2026-12-01 03:00").
 fn parse_backup_stem(stem: &str) -> Option<(&str, String)> {
-    if stem.len() < 17 {
+    if stem.len() < 17 || !stem.is_char_boundary(stem.len() - 15) {
         return None;
     }
     let (db, stamp) = stem.split_at(stem.len() - 15);

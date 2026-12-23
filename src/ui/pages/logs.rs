@@ -753,7 +753,7 @@ fn line_job(line: &str, query: &str, level: Level, font: &FontId, p: &Palette) -
     job
 }
 
-/// Plain-English name of a log file: "Apache errors", "PHP 8.4.28 errors", "shop requests".
+/// Plain-English name of a log file: "Apache errors", "PHP 8.4.29 errors", "shop requests".
 fn describe(file: &str, group: Group, label_of: impl Fn(&str) -> Option<String>) -> String {
     let stem = file.strip_suffix(".log").or_else(|| file.strip_suffix(".LOG")).unwrap_or(file);
     let (base, kind) = if let Some(b) = stem.strip_suffix("-error") {
@@ -857,8 +857,8 @@ fn demo_files() -> Vec<LogFile> {
         f("mail.log", Group::Services, 3_120, 3_600),
         f("mariadb-error.log", Group::Services, 9_870, 2 * 3600),
         f("php-7.4.33-error.log", Group::Services, 1_210, 2 * 86_400),
-        f("php-8.3.37-error.log", Group::Services, 6_402, 5 * 3600),
-        f("php-8.4.28-error.log", Group::Services, 18_944, 90),
+        f("php-8.3.38-error.log", Group::Services, 6_402, 5 * 3600),
+        f("php-8.4.29-error.log", Group::Services, 18_944, 90),
         f("postgres.log", Group::Services, 4_410, 3 * 3600),
         f("blog-error.log", Group::Sites, 2_806, 26 * 60),
         f("shop-access.log", Group::Sites, 712_004, 4),
@@ -869,20 +869,20 @@ fn demo_files() -> Vec<LogFile> {
 fn demo_text(name: &str) -> String {
     let lines: &[&str] = match name {
         "apache-error.log" => &[
-            "[Sat Dec 05 09:02:10.118204 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00455: Apache/2.4.71 (Win64) OpenSSL/3.5.4 configured -- resuming normal operations",
+            "[Sat Dec 05 09:02:10.118204 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00455: Apache/2.4.72 (Win64) OpenSSL/3.5.4 configured -- resuming normal operations",
             "[Sat Dec 05 09:02:10.118204 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00456: Apache Lounge VS18 Server built: Nov 12 2026 10:41:07",
-            r#"[Sat Dec 05 09:02:10.118204 2026] [core:notice] [pid 4120:tid 388] AH00094: Command line: 'C:\Users\Alex\ServeForge\bin\apache\2.4.71\bin\httpd.exe -d C:/Users/Alex/ServeForge/bin/apache/2.4.71 -f C:\Users\Alex\ServeForge\etc\apache\httpd.conf'"#,
+            r#"[Sat Dec 05 09:02:10.118204 2026] [core:notice] [pid 4120:tid 388] AH00094: Command line: 'C:\Users\Alex\ServeForge\bin\apache\2.4.72\bin\httpd.exe -d C:/Users/Alex/ServeForge/bin/apache/2.4.72 -f C:\Users\Alex\ServeForge\etc\apache\httpd.conf'"#,
             "[Sat Dec 05 09:02:10.134511 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00418: Parent: Created child process 4217",
             "[Sat Dec 05 09:02:10.402176 2026] [mpm_winnt:notice] [pid 4217:tid 412] AH00354: Child: Starting 150 worker threads.",
             "[Sat Dec 05 09:14:31.770012 2026] [ssl:warn] [pid 4217:tid 412] AH01909: crm-legacy.localhost:443:0 server certificate does NOT include an ID which matches the server name",
             "[Sat Dec 05 10:22:48.305917 2026] [proxy_fcgi:error] [pid 4217:tid 1544] [client 127.0.0.1:52214] AH01071: Got error 'PHP message: PHP Fatal error:  Uncaught Error: Call to undefined method App\\Models\\Order::totals() in C:\\Users\\Alex\\ServeForge\\www\\shop\\app\\Http\\Controllers\\OrderController.php:57', referer: http://shop.localhost/orders",
             "[Sat Dec 05 10:31:02.009114 2026] [core:info] [pid 4217:tid 1544] [client 127.0.0.1:52388] AH00128: File does not exist: C:/Users/Alex/ServeForge/www/blog/favicon.ico",
             "[Sat Dec 05 11:05:44.640281 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00424: Parent: Received restart signal -- Restarting the server.",
-            "[Sat Dec 05 11:05:45.112930 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00455: Apache/2.4.71 (Win64) OpenSSL/3.5.4 configured -- resuming normal operations",
+            "[Sat Dec 05 11:05:45.112930 2026] [mpm_winnt:notice] [pid 4120:tid 388] AH00455: Apache/2.4.72 (Win64) OpenSSL/3.5.4 configured -- resuming normal operations",
             "[Sat Dec 05 11:05:45.401553 2026] [mpm_winnt:notice] [pid 4890:tid 420] AH00354: Child: Starting 150 worker threads.",
             "[Sat Dec 05 11:48:19.227045 2026] [php:warn] [pid 4890:tid 1608] [client 127.0.0.1:53017] PHP Deprecated:  Creation of dynamic property Legacy_Report::$total is deprecated in C:/Users/Alex/ServeForge/www/crm-legacy/lib/report.php on line 212",
         ],
-        "php-8.4.28-error.log" | "shop-error.log" => &[
+        "php-8.4.29-error.log" | "shop-error.log" => &[
             r#"[05-Dec-2026 09:41:17 UTC] PHP Warning:  Undefined array key "variant" in C:\Users\Alex\ServeForge\www\shop\app\Http\Controllers\CartController.php on line 88"#,
             r#"[05-Dec-2026 09:41:17 UTC] PHP Stack trace:"#,
             r#"[05-Dec-2026 09:41:17 UTC] PHP   1. {main}() C:\Users\Alex\ServeForge\www\shop\public\index.php:0"#,
@@ -983,7 +983,7 @@ mod tests {
         let none = |_: &str| None;
         assert_eq!(describe("apache-error.log", Group::Services, none), "Apache errors");
         assert_eq!(describe("apache-access.log", Group::Services, none), "Apache requests");
-        assert_eq!(describe("php-8.4.28-error.log", Group::Services, none), "PHP 8.4.28 errors");
+        assert_eq!(describe("php-8.4.29-error.log", Group::Services, none), "PHP 8.4.29 errors");
         assert_eq!(describe("mariadb.log", Group::Services, none), "MariaDB output");
         assert_eq!(describe("shop-access.log", Group::Sites, none), "shop requests");
         assert_eq!(describe("thing.log", Group::Services, |_| Some("Thing".into())), "Thing output");

@@ -454,6 +454,15 @@ pub fn process_usage(pid: u32) -> Option<(u64, u64)> {
     Some((mem.WorkingSetSize as u64, ft(k) + ft(u)))
 }
 
+/// When a process started (100 ns units since 1601).
+pub fn process_started(pid: u32) -> Option<u64> {
+    use windows::Win32::System::Threading::{GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION};
+    let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u).ok()? };
+    Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+}
+
 /// A process from the system snapshot.
 #[derive(Clone, Debug)]
 pub struct ProcEntry {
@@ -495,12 +504,22 @@ pub fn process_list() -> Vec<ProcEntry> {
 }
 
 /// The PIDs of a process's descendants (children first-level and deeper).
+/// Windows gives numbers of ended processes to new ones, so a program whose
+/// long gone parent had this number looks like a child; a real child is
+/// never older than its parent.
 pub fn descendants(pid: u32, list: &[ProcEntry]) -> Vec<u32> {
+    descendants_with(pid, list, &|parent, child| match (process_started(parent), process_started(child)) {
+        (Some(p), Some(c)) => c >= p,
+        _ => false,
+    })
+}
+
+fn descendants_with(pid: u32, list: &[ProcEntry], real: &dyn Fn(u32, u32) -> bool) -> Vec<u32> {
     let mut out = Vec::new();
     let mut frontier = vec![pid];
     while let Some(p) = frontier.pop() {
         for e in list {
-            if e.parent == p && e.pid != pid && !out.contains(&e.pid) && e.pid != 0 {
+            if e.parent == p && e.pid != pid && !out.contains(&e.pid) && e.pid != 0 && real(p, e.pid) {
                 out.push(e.pid);
                 frontier.push(e.pid);
             }
@@ -703,9 +722,29 @@ mod tests {
             ProcEntry { pid: 12, parent: 11, name: "c".into() },
             ProcEntry { pid: 13, parent: 2, name: "d".into() },
         ];
-        let mut d = descendants(10, &l);
+        let mut d = descendants_with(10, &l, &|_, _| true);
         d.sort();
         assert_eq!(d, vec![11, 12]);
+        // 11 is older than 10: it only has the number of its long gone parent.
+        assert!(descendants_with(10, &l, &|_, child| child != 11).is_empty());
+    }
+
+    #[test]
+    fn real_children_are_found_and_older_programs_are_not() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "20", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (me, kid) = (std::process::id(), child.id());
+        assert!(descendants(me, &process_list()).contains(&kid));
+        // The same two processes the other way round.
+        let fake = [ProcEntry { pid: me, parent: kid, name: "x".into() }];
+        assert!(descendants(kid, &fake).is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

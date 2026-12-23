@@ -290,6 +290,21 @@ struct Watch {
     opened: bool,
     mtime: Option<SystemTime>,
     save: Option<u64>,
+    /// The last change did not reach the server (yet).
+    unsaved: bool,
+}
+
+impl Watch {
+    /// Deletes the local copy, unless it holds changes the server does not
+    /// have. Returns the copy that was kept.
+    fn clean_up(&self) -> Option<PathBuf> {
+        let now = std::fs::metadata(&self.local).and_then(|m| m.modified()).ok();
+        if self.opened && (self.unsaved || (now.is_some() && now != self.mtime)) {
+            return Some(self.local.clone());
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+        None
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -354,16 +369,13 @@ impl FtpView {
                 }),
             )
         } else {
-            let sites = SiteStore::load(&SiteStore::file(&sh.app_dir)).unwrap_or_else(|_| SiteStore::in_memory(Vec::new()));
+            let sites = SiteStore::load_or_new(&SiteStore::file(&sh.app_dir));
             (sites, KnownHosts::load(&KnownHosts::file(&sh.app_dir)), queue::new_shared())
         };
         let prefs: ServerPrefs = if demo {
             ServerPrefs::default()
         } else {
-            std::fs::read(server_prefs_file(&sh.app_dir))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default()
+            crate::util::load_json(&server_prefs_file(&sh.app_dir))
         };
         let password = crate::sys::unseal(&prefs.password).unwrap_or_default();
         let mut v = FtpView {
@@ -423,7 +435,6 @@ impl FtpView {
     pub fn ui(&mut self, ui: &mut Ui, sh: &mut Shared) {
         self.ensure_waker(ui.ctx());
         self.poll(sh);
-        self.watch_edits(sh);
         self.explorer_drop(ui.ctx(), sh);
         if let Some(text) = self.copy.take() {
             ui.ctx().copy_text(text);
@@ -440,7 +451,7 @@ impl FtpView {
             }
         });
 
-        self.tab_strip(ui);
+        self.tab_strip(ui, sh);
         ui.add_space(8.0);
         match self.active {
             Some(i) if i < self.tabs.len() => self.session_ui(ui, sh, i),
@@ -454,6 +465,10 @@ impl FtpView {
     /// Modal dialogs; called once per frame after the page.
     pub fn dialogs(&mut self, ctx: &egui::Context, sh: &mut Shared) {
         self.ensure_waker(ctx);
+        // Also while another page is open or the window is hidden: a file
+        // saved in the editor is uploaded at once.
+        self.poll(sh);
+        self.watch_edits(sh);
         self.trust_dialog(ctx, sh);
         self.conflict_dialog(ctx);
         self.site_dialog(ctx, sh);
@@ -472,14 +487,14 @@ impl FtpView {
             s.stop();
         }
         for w in self.watches.drain(..) {
-            let _ = std::fs::remove_dir_all(&w.dir);
+            w.clean_up();
         }
     }
 
     fn ensure_waker(&mut self, ctx: &egui::Context) {
         if self.waker.is_none() {
             let ctx = ctx.clone();
-            self.waker = Some(Arc::new(move || ctx.request_repaint()));
+            self.waker = Some(Arc::new(move || crate::tray::wake_ui(&ctx)));
         }
     }
 
@@ -582,7 +597,12 @@ impl FtpView {
         }
     }
 
-    fn close_tab(&mut self, i: usize) {
+    /// Whether files are being transferred or wait for it.
+    pub fn is_transferring(&self) -> bool {
+        self.queue.lock().active() > 0
+    }
+
+    fn close_tab(&mut self, sh: &mut Shared, i: usize) {
         let mut t = self.tabs.remove(i);
         if let Some(mut s) = t.session.take() {
             s.shutdown();
@@ -592,7 +612,9 @@ impl FtpView {
         }
         self.watches.retain(|w| {
             if w.tab == t.id {
-                let _ = std::fs::remove_dir_all(&w.dir);
+                if let Some(kept) = w.clean_up() {
+                    sh.toast(format!("Your changes to {} were not uploaded. The file is kept: {}", ftp::rname(&w.remote), kept.display()), true);
+                }
                 false
             } else {
                 true
@@ -711,7 +733,7 @@ impl FtpView {
         for name in names {
             let (src, local, remote) = match dir {
                 Direction::Upload => (t.local.entry(name), t.local.local_path(name), t.remote.remote_path(name)),
-                Direction::Download => (t.remote.entry(name), t.local.local_path(name), t.remote.remote_path(name)),
+                Direction::Download => (t.remote.entry(name), t.local.local_path(&ftp::local_name(name)), t.remote.remote_path(name)),
             };
             let Some(e) = src else { continue };
             q.add(t.id, dir, local, remote, e.is_dir, e.size);
@@ -763,7 +785,7 @@ impl FtpView {
         let dir = ftp::ftp_dir(&self.app_dir)
             .join("edit")
             .join(format!("{}-{}", t.id, crate::sys::random_token(6)));
-        let local = dir.join(name);
+        let local = dir.join(ftp::local_name(name));
         let remote = t.remote.remote_path(name);
         let fetch = {
             let mut q = self.queue.lock();
@@ -784,6 +806,7 @@ impl FtpView {
             opened: false,
             mtime: None,
             save: None,
+            unsaved: false,
         });
     }
 
@@ -824,9 +847,10 @@ impl FtpView {
                     Some(State::Done) => {
                         sh.toast(format!("Saved {} to the server.", ftp::rname(&w.remote)), false);
                         w.save = None;
+                        w.unsaved = false;
                     }
                     Some(State::Failed(msg)) => {
-                        sh.toast(format!("Could not upload {}: {msg}", ftp::rname(&w.remote)), true);
+                        sh.toast(format!("Could not upload {}: {msg} Save it again to retry.", ftp::rname(&w.remote)), true);
                         w.save = None;
                     }
                     Some(State::Cancelled) | None => w.save = None,
@@ -836,6 +860,7 @@ impl FtpView {
             let now = std::fs::metadata(&w.local).and_then(|m| m.modified()).ok();
             if now.is_some() && now != w.mtime {
                 w.mtime = now;
+                w.unsaved = true;
                 let size = std::fs::metadata(&w.local).map(|m| m.len()).unwrap_or(0);
                 let mut q = self.queue.lock();
                 let id = q.add(w.tab, Direction::Upload, w.local.clone(), w.remote.clone(), false, size);
@@ -894,7 +919,7 @@ impl FtpView {
     // Tab strip
     // ----------------------------------------------------------------------------------
 
-    fn tab_strip(&mut self, ui: &mut Ui) {
+    fn tab_strip(&mut self, ui: &mut Ui, sh: &mut Shared) {
         let p = pal(ui);
         let mut close = None;
         let mut pick = None;
@@ -931,7 +956,7 @@ impl FtpView {
             self.active = a;
         }
         if let Some(i) = close {
-            self.close_tab(i);
+            self.close_tab(sh, i);
         }
     }
 
@@ -2054,6 +2079,10 @@ impl FtpView {
                 } else {
                     let new = t.local.local_path(&name);
                     let r = match old {
+                        // Windows would replace the other file without asking.
+                        Some(o) if new.exists() && o.to_lowercase() != name.to_lowercase() => {
+                            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "there is already a file or folder with this name"))
+                        }
                         Some(o) => std::fs::rename(t.local.local_path(&o), &new),
                         None => std::fs::create_dir(&new),
                     };

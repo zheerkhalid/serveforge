@@ -495,10 +495,8 @@ impl App {
             self.sh.touch_settings();
         }
         self.first_run_followup();
+        self.ctl.notes.extend(crate::util::take_damaged().into_iter().map(|t| (t, true)));
         for (text, error) in std::mem::take(&mut self.ctl.notes) {
-            if text.starts_with("Scheduled backup finished") {
-                self.ctl.backup_finished();
-            }
             if error {
                 if let Some(tray) = &self.tray {
                     if !self.window_visible() {
@@ -534,7 +532,7 @@ impl App {
             }
             if self.hwnd != 0 {
                 let wake = ctx.clone();
-                self.tray = Tray::start(self.hwnd, self.tray_tx.clone(), Box::new(move || wake.request_repaint()));
+                self.tray = Tray::start(self.hwnd, self.tray_tx.clone(), Box::new(move || tray::wake_ui(&wake)));
                 if let Some(f) = self.ctl.session_end_handler() {
                     tray::on_end_session(f);
                 }
@@ -562,8 +560,8 @@ impl App {
                 }
                 TrayEvent::Exit => {
                     self.exiting = true;
-                    self.exit_confirmed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    tray::wake_ui(ctx);
                 }
                 TrayEvent::StartAll => self.ctl.start_all(&self.sh.settings),
                 TrayEvent::StopAll => self.ctl.stop_all(),
@@ -602,7 +600,7 @@ impl App {
         if self.exit_confirmed {
             return;
         }
-        let jobs = !self.ctl.busy.is_empty() || !self.ctl.installs.is_empty();
+        let jobs = !self.ctl.busy.is_empty() || !self.ctl.installs.is_empty() || self.databases.is_moving() || self.ftp.is_transferring();
         if jobs {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exiting = false;
@@ -619,7 +617,7 @@ impl App {
         let mut quit = false;
         let dismissed = widgets::modal(ctx, "exit", 440.0, |ui| {
             widgets::modal_title(ui, "Work is still in progress");
-            widgets::para(ui, "A download or a service start is still running. If you exit now it is cancelled; you can do it again later.");
+            widgets::para(ui, "A download, a transfer, an import or export, or a service start is still running. If you exit now it is cancelled; you can do it again later.");
             ui.add_space(10.0);
             widgets::button_row(ui, |ui| {
                 if widgets::danger_button(ui, "Exit anyway", true).clicked() {
@@ -633,6 +631,8 @@ impl App {
         if quit {
             self.exit_dialog = false;
             self.exit_confirmed = true;
+            // Really exit, also when closing means "to the notification area".
+            self.exiting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if close || dismissed {
             self.exit_dialog = false;
@@ -810,6 +810,7 @@ fn rail_item(ui: &mut egui::Ui, active: bool, icon: Icon, label: &str, count: Op
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        tray::frame_started();
         self.pump(ctx);
         self.handle_tray(ctx);
         self.handle_close(ctx);

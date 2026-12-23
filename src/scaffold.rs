@@ -467,7 +467,7 @@ fn ensure_php_ini(layout: &Layout, settings: &Settings, version: &str, dir: &Pat
     let base = std::fs::read_to_string(dir.join("php.ini-development")).unwrap_or_default();
     let opts = crate::stack::PhpConfig::load(layout).options(version);
     let ini = crate::stack::php_ini(&plan, &pool, &opts, &base);
-    let mut reg = crate::generated::Registry::open(&layout.etc());
+    let mut reg = crate::generated::Registry::edit(&layout.etc());
     if reg.write(&path, &ini).is_ok() {
         let _ = reg.save();
     }
@@ -1013,12 +1013,13 @@ pub fn remove_site(layout: &Layout, site: &Site, recycle: bool) -> Result<(), St
     if store.sites.remove(&site.name).is_some() {
         store.save(&layout.sites_file())?;
     }
-    let mut reg = crate::generated::Registry::open(&layout.etc());
+    let mut reg = crate::generated::Registry::edit(&layout.etc());
     for server in ["apache", "nginx"] {
         let p = layout.etc().join(server).join("sites").join(format!("{}.conf", site.name));
         let _ = reg.reset(&p);
     }
     let _ = reg.save();
+    drop(reg);
     if recycle {
         for ext in ["crt", "key"] {
             let _ = std::fs::remove_file(layout.ssl().join("sites").join(format!("{}.{ext}", site.name)));
@@ -1030,10 +1031,15 @@ pub fn remove_site(layout: &Layout, site: &Site, recycle: bool) -> Result<(), St
 /// Moves a file or folder to the Recycle Bin (never a permanent delete).
 pub fn recycle_path(path: &Path) -> Result<(), String> {
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
+        SHFILEOPSTRUCTW,
     };
-    if !path.exists() {
-        return Ok(());
+    let Ok(md) = std::fs::symlink_metadata(path) else { return Ok(()) };
+    if md.file_type().is_symlink() {
+        // A link to a project elsewhere: only the link goes, never the project.
+        return std::fs::remove_dir(path)
+            .or_else(|_| std::fs::remove_file(path))
+            .map_err(|e| format!("Could not remove the link {}: {e}", path.display()));
     }
     let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut text = full.to_string_lossy().to_string();
@@ -1050,7 +1056,9 @@ pub fn recycle_path(path: &Path) -> Result<(), String> {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: windows::core::PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
+        // Without FOF_WANTNUKEWARNING a folder that does not fit into the
+        // Recycle Bin (or on a drive without one) would be deleted for good.
+        fFlags: (FOF_WANTNUKEWARNING.0 | FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
         ..Default::default()
     };
     // SAFETY: `from` is a valid double-NUL-terminated wide string that outlives the call.

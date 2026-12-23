@@ -138,6 +138,27 @@ pub fn rname(path: &str) -> &str {
     }
 }
 
+/// The name a remote file gets on this PC. Servers allow names Windows does
+/// not (`a:b`, `x?`), and a hostile one could send `..\\..\\x` to write
+/// outside the chosen folder.
+pub fn local_name(name: &str) -> String {
+    let mut s: String =
+        name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let keep = s.trim_end_matches([' ', '.']).len();
+    if keep < s.len() {
+        let n = s[keep..].chars().count();
+        s.truncate(keep);
+        s.extend(std::iter::repeat_n('_', n));
+    }
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    if device || s.is_empty() {
+        s.insert(0, '_');
+    }
+    s
+}
+
 /// Lists a local folder. Hidden and system entries are kept; `.`/`..` are not.
 pub fn list_local(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
@@ -338,7 +359,7 @@ fn plan_sync_limited(
         let mut names: Vec<&Entry> = src.iter().collect();
         names.sort_by(|a, b| a.name.cmp(&b.name));
         for e in names {
-            let (lpath, rpath) = (ldir.join(&e.name), rjoin(&rdir, &e.name));
+            let (lpath, rpath) = (ldir.join(local_name(&e.name)), rjoin(&rdir, &e.name));
             if e.is_dir {
                 match dst.iter().find(|d| d.name == e.name) {
                     None => plan.items.push(SyncItem { local: lpath, remote: rpath, is_dir: true, size: 0 }),
@@ -386,6 +407,23 @@ mod tests {
         std::fs::write(path, data).unwrap();
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64);
         std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn remote_names_stay_inside_the_chosen_folder() {
+        for ok in ["index.php", "وێنە ١.jpg", ".htaccess", "a b.txt", "console.log"] {
+            assert_eq!(local_name(ok), ok);
+        }
+        assert_eq!(local_name(".."), "__");
+        assert_eq!(local_name("..\\..\\x.exe"), ".._.._x.exe");
+        assert_eq!(local_name("C:\\x"), "C__x");
+        assert_eq!(local_name("a?.txt. "), "a_.txt__");
+        assert_eq!(local_name("nul.txt"), "_nul.txt");
+        assert_eq!(local_name("COM1"), "_COM1");
+        for bad in ["..", "/etc/x", "..\\y", "D:\\z", "a:b", ""] {
+            let p = Path::new("D:\\dl").join(local_name(bad));
+            assert_eq!(p.parent(), Some(Path::new("D:\\dl")), "{bad}");
+        }
     }
 
     #[test]

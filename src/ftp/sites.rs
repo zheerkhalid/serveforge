@@ -169,6 +169,18 @@ impl SiteStore {
         Ok(s)
     }
 
+    /// Like [`SiteStore::load`], for the window: a list that cannot be read is
+    /// kept as `sites.json.damaged` and an empty one takes its place, so that
+    /// new sites are saved again.
+    pub fn load_or_new(path: &Path) -> SiteStore {
+        SiteStore::load(path).unwrap_or_else(|_| {
+            if let Ok(b) = std::fs::read(path) {
+                crate::util::keep_damaged(path, &b);
+            }
+            SiteStore { path: Some(path.to_path_buf()), sites: Vec::new() }
+        })
+    }
+
     /// A store that is never written (demo).
     pub fn in_memory(sites: Vec<Site>) -> SiteStore {
         SiteStore { path: None, sites }
@@ -210,12 +222,7 @@ impl SiteStore {
 
 /// Writes through a temporary file and a rename, so a crash never leaves half a file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("Could not write {}: {e}", path.display()))
+    crate::util::write_atomic(path, data).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -225,6 +232,14 @@ mod tests {
     #[test]
     fn passwords_are_sealed_on_disk() {
         let dir = super::super::test_dir("sites");
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{ \"sites\": [").unwrap();
+        let mut fresh = SiteStore::load_or_new(&bad);
+        assert!(fresh.sites.is_empty());
+        fresh.upsert(Site { id: "x".into(), ..Site::default() });
+        fresh.save().unwrap();
+        assert_eq!(SiteStore::load(&bad).unwrap().sites.len(), 1);
+        assert_eq!(std::fs::read(dir.join("bad.json.damaged")).unwrap(), b"{ \"sites\": [");
         let path = dir.join("sites.json");
         let mut store = SiteStore::load(&path).unwrap();
         let mut site = Site {

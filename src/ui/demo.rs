@@ -17,10 +17,10 @@ pub fn layout() -> Layout {
 
 /// Installed component versions in the demo: (component id, version).
 pub const INSTALLED: &[(&str, &str)] = &[
-    ("apache", "2.4.71"),
+    ("apache", "2.4.72"),
     ("nginx", "1.30.8"),
-    ("php", "8.4.28"),
-    ("php", "8.3.37"),
+    ("php", "8.4.29"),
+    ("php", "8.3.38"),
     ("php", "7.4.33"),
     ("xdebug", "3.5.3-php8.4"),
     ("mariadb", "11.8.10"),
@@ -86,9 +86,9 @@ pub fn plan() -> Plan {
         dir: layout.component_version("php", v),
         ports: (0..4).map(|w| crate::stack::php_port(settings.ports.php_base, v, w)).collect(),
     };
-    plan.pools = vec![pool("7.4.33"), pool("8.3.37"), pool("8.4.28")];
+    plan.pools = vec![pool("7.4.33"), pool("8.3.38"), pool("8.4.29")];
     plan.default_php = Some("php84".into());
-    plan.apache = Some(("2.4.71".into(), layout.component_version("apache", "2.4.71")));
+    plan.apache = Some(("2.4.72".into(), layout.component_version("apache", "2.4.72")));
     plan.nginx = Some(("1.30.8".into(), layout.component_version("nginx", "1.30.8")));
     plan.phpmyadmin = Some(layout.component_version("phpmyadmin", "5.2.3"));
     plan.adminer = Some(layout.component_version("adminer", "6.3.2"));

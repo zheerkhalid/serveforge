@@ -69,7 +69,7 @@ fn demo_config() -> PhpConfig {
     o.ini.insert("memory_limit".into(), "1G".into());
     o.ini.insert("date.timezone".into(), "Asia/Baghdad".into());
     o.ini.insert("realpath_cache_size".into(), "4096K".into());
-    c.versions.insert("8.4.28".into(), o);
+    c.versions.insert("8.4.29".into(), o);
     c
 }
 
@@ -82,6 +82,8 @@ pub struct PhpPage {
     config: Option<PhpConfig>,
     saved: PhpConfig,
     config_task: Option<Task<PhpConfig>>,
+    /// The file `config` came from, and its time when it was read.
+    config_file: (std::path::PathBuf, Option<std::time::SystemTime>),
     info: Option<(String, VersionInfo)>,
     info_task: Option<(String, Task<VersionInfo>)>,
     /// Text boxes of the selected version: one per common setting, and the others.
@@ -104,6 +106,7 @@ impl PhpPage {
             config: None,
             saved: PhpConfig::default(),
             config_task: None,
+            config_file: Default::default(),
             info: None,
             info_task: None,
             common: Vec::new(),
@@ -129,6 +132,20 @@ impl PhpPage {
         }
         if let Some(v) = poll(&mut self.versions_task) {
             self.versions = v;
+        }
+        // Restored settings or another stack folder: read the choices again,
+        // unless there are changes here that are not saved yet.
+        if !ctl.demo && self.saving.is_none() {
+            let path = PhpConfig::path(&sh.layout());
+            let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let now = (path, time);
+            if self.config_file != now {
+                let moved = self.config_file.0 != now.0;
+                self.config_file = now;
+                if self.config.is_some() && (moved || !self.dirty()) {
+                    self.config = None;
+                }
+            }
         }
         if self.config.is_none() && self.config_task.is_none() {
             self.config_task = Some(if ctl.demo {
@@ -747,7 +764,7 @@ impl PhpPage {
             }
             let layout = sh.layout();
             self.resetting = Some(Task::spawn(ctx, move || {
-                let mut reg = Registry::open(&layout.etc());
+                let mut reg = Registry::edit(&layout.etc());
                 reg.reset(&ini_path(&layout, &version)).map_err(|e| e.to_string())?;
                 reg.save().map_err(|e| e.to_string())
             }));

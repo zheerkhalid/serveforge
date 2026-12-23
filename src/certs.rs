@@ -105,6 +105,16 @@ fn load_ca(ssl: &Path) -> Result<(rcgen::Certificate, KeyPair), String> {
     Ok((cert, key))
 }
 
+/// Is the certificate of a site so old that it should be made again?
+/// (It is valid for at least 365 days from the day it was written.)
+pub fn is_old(ssl: &Path, name: &str) -> bool {
+    std::fs::metadata(ssl.join("sites").join(format!("{name}.crt")))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() > 330 * 86_400)
+}
+
 /// Makes (or remakes) the certificate for a site: `name.localhost`,
 /// `*.name.localhost`, the `.test` forms, `localhost` and the loopback addresses.
 pub fn issue_site(ssl: &Path, name: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -163,7 +173,7 @@ pub fn untrust_command() -> (String, Vec<String>) {
 /// Runs the trust command (only ever called after the user confirmed).
 pub fn trust(ssl: &Path) -> Result<(), String> {
     let (exe, args) = trust_command(ssl);
-    let st = std::process::Command::new(exe)
+    let st = crate::sys::hidden_command(exe)
         .args(args)
         .status()
         .map_err(|e| format!("Could not run certutil: {e}"))?;

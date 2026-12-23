@@ -26,19 +26,31 @@ pub struct Registry {
     file: PathBuf,
     base: PathBuf,
     map: BTreeMap<String, String>,
+    _writing: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
+/// One writer at a time: two jobs that read the record, wrote files and saved
+/// the record at the same moment would lose each other's hashes, and the
+/// files would then count as "edited by you" and never be updated again.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Registry {
+    /// For writing files: waits until no other job in this program does.
+    /// Drop it (after [`Registry::save`]) before opening it again.
+    pub fn edit(etc: &Path) -> Registry {
+        let guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        Registry { _writing: Some(guard), ..Registry::open(etc) }
+    }
+
+    /// For looking only.
     pub fn open(etc: &Path) -> Registry {
         let file = etc.join(".generated.json");
-        let map = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let map = crate::util::load_json(&file);
         Registry {
             file,
             base: etc.parent().unwrap_or(etc).to_path_buf(),
             map,
+            _writing: None,
         }
     }
 
@@ -66,12 +78,7 @@ impl Registry {
                 _ => return Ok(Outcome::KeptUserEdit),
             }
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("sf-tmp");
-        std::fs::write(&tmp, content)?;
-        std::fs::rename(&tmp, path)?;
+        crate::util::write_atomic(path, content.as_bytes())?;
         self.map.insert(key, new_hash);
         Ok(Outcome::Written)
     }
@@ -95,19 +102,36 @@ impl Registry {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(
-            &self.file,
-            serde_json::to_string_pretty(&self.map).unwrap_or_default(),
-        )
+        crate::util::write_atomic(&self.file, serde_json::to_string_pretty(&self.map).unwrap_or_default().as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writers_do_not_lose_each_others_files() {
+        let d = std::env::temp_dir().join(format!("sf-gen2-{}", crate::sys::random_token(8)));
+        let etc = d.join("etc");
+        let jobs: Vec<_> = (0..8)
+            .map(|i| {
+                let etc = etc.clone();
+                std::thread::spawn(move || {
+                    let mut r = Registry::edit(&etc);
+                    r.write(&etc.join(format!("{i}.conf")), "x").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    r.save().unwrap();
+                })
+            })
+            .collect();
+        jobs.into_iter().for_each(|j| j.join().unwrap());
+        let r = Registry::open(&etc);
+        for i in 0..8 {
+            assert!(!r.is_user_edited(&etc.join(format!("{i}.conf"))), "{i}.conf");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn user_edits_are_kept_until_reset() {

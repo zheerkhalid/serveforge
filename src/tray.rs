@@ -107,6 +107,36 @@ pub fn hide_window(raw: isize) {
     }
 }
 
+/// The application window, once the tray has started.
+static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// A frame was asked for while the window is hidden and has not run yet.
+static FRAME_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the user interface run once more, also while its window is hidden.
+/// Windows sends no paint messages to hidden windows, and without one the
+/// window library never calls the program: crashed services would not be
+/// restarted, scheduled backups would not run and the tray menu would do
+/// nothing. So one is posted by hand.
+pub fn wake_ui(ctx: &eframe::egui::Context) {
+    use std::sync::atomic::Ordering::SeqCst;
+    ctx.request_repaint();
+    let raw = MAIN.load(SeqCst);
+    // SAFETY: a window of this process; a stale handle just fails.
+    unsafe {
+        if raw != 0 && !IsWindowVisible(hwnd(raw)).as_bool() && !FRAME_ASKED.swap(true, SeqCst) {
+            let sent = PostMessageW(hwnd(raw), WM_PAINT, WPARAM(0), LPARAM(0));
+            if sent.is_err() {
+                FRAME_ASKED.store(false, SeqCst);
+            }
+        }
+    }
+}
+
+/// To be called at the start of every frame.
+pub fn frame_started() {
+    FRAME_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Shows a window again, restores it if minimised and brings it to the front.
 pub fn show_window(raw: isize) {
     if raw != 0 {
@@ -236,17 +266,6 @@ fn main_window() -> isize {
     with_state(|s| s.main_window).unwrap_or(0)
 }
 
-/// A hidden window does not run its event loop: nudge it with a harmless message.
-fn wake_main() {
-    let main = main_window();
-    if main != 0 {
-        // SAFETY: posting to a window of this process; a stale handle just fails.
-        unsafe {
-            let _ = PostMessageW(hwnd(main), WM_NULL, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
 fn show_main() {
     show_window(main_window());
     emit(TrayEvent::Show);
@@ -282,15 +301,12 @@ unsafe fn tray_menu(window: HWND) {
         MENU_SHOW => show_main(),
         MENU_START_ALL => {
             emit(TrayEvent::StartAll);
-            wake_main();
         }
         MENU_STOP_ALL => {
             emit(TrayEvent::StopAll);
-            wake_main();
         }
         MENU_OPEN_LOCALHOST => {
             emit(TrayEvent::OpenLocalhost);
-            wake_main();
         }
         MENU_OPEN_MAIL => {
             show_main();
@@ -298,12 +314,9 @@ unsafe fn tray_menu(window: HWND) {
         }
         MENU_OPEN_FOLDER => {
             emit(TrayEvent::OpenFolder);
-            wake_main();
         }
         MENU_EXIT => {
-            // The main window must be awake to process the exit.
             emit(TrayEvent::Exit);
-            wake_main();
         }
         _ => {}
     }
@@ -394,6 +407,7 @@ impl Tray {
         tx: Sender<TrayEvent>,
         wake: Box<dyn Fn() + Send>,
     ) -> Option<Tray> {
+        MAIN.store(main_window, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut g) = STATE.lock() {
             *g = Some(State {
                 tx,

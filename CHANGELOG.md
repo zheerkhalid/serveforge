@@ -3,6 +3,55 @@
 All notable changes to ServeForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+A full review of the program: running unattended in the notification area, backups you can trust, and files that could be lost.
+
+### Added
+
+- **Linked projects are sites.** A folder link or junction in `www` (for a project that lives elsewhere) gets its own address like any other folder.
+- **Sharing in the local network works with either web server**, also when Apache runs next to nginx as the second one.
+
+### Fixed: installing
+
+- **Apache and PHP could not be installed any more.** Their publishers replaced the versions ServeForge knew, and the old downloads were gone. The catalog now has Apache 2.4.72 and PHP 8.6.1, 8.5.14, 8.4.29, 8.3.38 and 8.2.37. PHP versions are also found after php.net moves them to its archive, so this does not happen again with the next PHP release.
+- When a publisher takes a version away, ServeForge says so and points to *Check for updates* on the Components page instead of reporting a wrong SHA-256.
+
+### Fixed: while the window is hidden
+
+- **Hidden in the notification area, ServeForge did nothing:** crashed services were not restarted, scheduled backups did not run, and *Start all*, *Stop all* and *Exit* in the tray menu waited until the window was shown.
+- A service that had just been started could be taken for crashed and was started again.
+- *Exit anyway* only hid the window when closing means "to the notification area". Running transfers, imports and exports are asked about too.
+- Files opened from a server for editing are uploaded when you save them, also while another page is open. Changes that did not reach the server are no longer deleted with the connection: the file is kept and you are told where.
+
+### Fixed: data that could be lost
+
+- **Database exports and backups:** a full disk while writing the end of the file was not noticed, and an incomplete file counted as a backup. One database that failed stopped the backup of all others, and a scheduled backup that failed was reported as done; it is tried again after an hour now.
+- Removing old backups of `shop` could also remove those of a database called `shop-2`.
+- Damaged settings, site lists, PHP choices, FTP connections and server fingerprints were silently replaced by empty ones. The damaged file is kept with `.damaged` in its name, and ServeForge says so. All these files are written completely before they replace the old ones.
+- Deleting a site whose folder is a link removes only the link, not the project it points to.
+- An interrupted first start of a newer MariaDB, MySQL or PostgreSQL could leave a half-copied data folder that was used from then on. It is set aside, and the copy is made again.
+- Stopping Redis saves its data first, also when Windows shuts down.
+- A hosts file with letters in an older encoding keeps them, and one that cannot be read is never written.
+- FTP: a download the server ended early counted as complete. Renaming a local file onto an existing one replaced it without asking.
+
+### Fixed: other programs
+
+- Ending a service could also end unrelated programs that Windows had given the number of a finished process. Programs left over from an earlier run are only ended when they belong to the same component.
+
+### Security
+
+- Passwords and SQL statements are no longer passed on the command line of the database tools, where other programs can read them.
+- File names sent by an FTP server can no longer lead outside the folder you download to; names Windows does not allow are adjusted.
+
+### Fixed: other
+
+- Mail in Kurdish or Arabic without an HTML header could end the mail catcher when it was opened; a damaged size from a mail client could do the same. A file with such a name in the backup folder closed ServeForge.
+- MariaDB and MySQL: Kurdish and Arabic text in the SQL page arrives intact. Rows that begin with "Warning" are shown. PostgreSQL tables with a dot in their name open.
+- Local HTTPS certificates are renewed before they expire. nginx passes the port on to PHP, so redirects stay on the right address.
+- A changed database password is stored even if you go to another page meanwhile. The PHP page shows the restored choices after *Restore*.
+- Two PHP versions of the same series (8.4.1 and 8.4.3) no longer fight over one port.
+
 ## [1.1.2] - 2026-12-19
 
 ### Changed

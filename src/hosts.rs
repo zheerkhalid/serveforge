@@ -118,6 +118,22 @@ pub fn merge(existing: &str, names: &[String]) -> String {
     out
 }
 
+/// The text of a hosts file, one character per byte: the file may hold text
+/// in any encoding, and what ServeForge does not own goes back unchanged. A
+/// missing file is empty; one that cannot be read is an error.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(b.iter().map(|b| *b as char).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The bytes of a text from [`read_text`].
+fn to_bytes(text: &str) -> Vec<u8> {
+    text.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect()
+}
+
 /// Applies a list of names (one per line, prepared in `staged`) to `hosts`.
 /// This runs elevated; it trusts nothing in the staged file.
 pub fn apply(staged: &Path, hosts: &Path) -> Result<(), String> {
@@ -129,22 +145,21 @@ pub fn apply(staged: &Path, hosts: &Path) -> Result<(), String> {
     if let Some(bad) = names.iter().find(|n| !valid_name(n)) {
         return Err(format!("Refusing the name \"{bad}\": only .test names are written."));
     }
-    let bytes = std::fs::read(hosts).unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes).to_string();
+    let text = read_text(hosts).map_err(|e| format!("Could not read the hosts file, so it was not changed: {e}"))?;
     let new = merge(&text, &names);
     if new == text {
         return Ok(());
     }
     let backup = hosts.with_file_name("hosts.serveforge-backup");
-    std::fs::write(&backup, &bytes).map_err(|e| format!("Could not back up the hosts file: {e}"))?;
-    std::fs::write(hosts, new.as_bytes()).map_err(|e| format!("Could not write the hosts file: {e}"))
+    std::fs::write(&backup, to_bytes(&text)).map_err(|e| format!("Could not back up the hosts file: {e}"))?;
+    std::fs::write(hosts, to_bytes(&new)).map_err(|e| format!("Could not write the hosts file: {e}"))
 }
 
 /// Writes the names to a staging file and runs the elevated helper. Returns
 /// Ok(false) when nothing had to change (no prompt shown).
 pub fn sync_system(tmp: &Path, names: &[String]) -> Result<bool, String> {
     let hosts = system_hosts_path();
-    let current = std::fs::read_to_string(&hosts).unwrap_or_default();
+    let current = read_text(&hosts).map_err(|e| format!("Could not read the hosts file: {e}"))?;
     if merge(&current, names) == current {
         return Ok(false);
     }

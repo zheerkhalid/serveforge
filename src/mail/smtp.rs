@@ -48,12 +48,33 @@ pub(super) fn serve(listener: TcpListener, server: Arc<Server>) {
         let spawned = std::thread::Builder::new()
             .name("smtp-conn".into())
             .spawn(move || {
+                let end = stream.try_clone();
                 let _ = session(stream, &server);
+                if let Ok(s) = end {
+                    close(s);
+                }
                 server.active.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
             // The thread never ran, so neither did its decrement.
             active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Ends a connection so that the last answers arrive. Closing a socket at
+/// once can reset the connection on Windows, and the reset destroys answers
+/// the client has not read yet (seen with clients that send everything in one
+/// go): finish sending, then wait briefly for the client to close.
+fn close(mut s: TcpStream) {
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    while drained < 2 << 20 {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
         }
     }
 }
@@ -346,7 +367,7 @@ fn session(stream: TcpStream, server: &Server) -> io::Result<()> {
                     }
                     Some(n) => {
                         // The chunk must be read whatever happens.
-                        let fits = tx.chunks.len() + n <= MAX_SIZE;
+                        let fits = tx.chunks.len().saturating_add(n) <= MAX_SIZE;
                         let mut taken = (&mut r).take(n as u64);
                         if fits && !tx.chunk_failed {
                             let before = tx.chunks.len();
@@ -559,9 +580,10 @@ impl Client {
             if line.len() < 3 {
                 return Err(format!("Unexpected reply: {line}"));
             }
-            let code: u16 = line[..3]
-                .parse()
-                .map_err(|_| format!("Unexpected reply: {line}"))?;
+            let code: u16 = line
+                .get(..3)
+                .and_then(|c| c.parse().ok())
+                .ok_or_else(|| format!("Unexpected reply: {line}"))?;
             text.push_str(line.get(4..).unwrap_or(""));
             if line.as_bytes().get(3) != Some(&b'-') {
                 return Ok((code, text));

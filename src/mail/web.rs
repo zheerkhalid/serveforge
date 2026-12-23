@@ -327,7 +327,8 @@ fn content_disposition(kind: &str, name: &str) -> String {
 fn with_base_target(html: &str) -> String {
     let base = "<base target=\"_blank\">";
     let trimmed = html.trim_start();
-    if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("<!doctype") {
+    // `get`: the ninth byte may be inside a Kurdish or Arabic letter.
+    if trimmed.get(..9).is_some_and(|t| t.eq_ignore_ascii_case("<!doctype")) {
         if let Some(end) = trimmed.find('>') {
             return format!("{}{base}{}", &trimmed[..=end], &trimmed[end + 1..]);
         }
@@ -593,6 +594,7 @@ mod tests {
             "<!DOCTYPE html><base target=\"_blank\"><p>"
         );
         assert_eq!(with_base_target("<p>"), "<base target=\"_blank\"><p>");
+        assert_eq!(with_base_target("سڵاو لە هەمووان"), "<base target=\"_blank\">سڵاو لە هەمووان");
         assert!(!cd.contains('\n'));
     }
 }

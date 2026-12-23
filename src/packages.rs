@@ -84,7 +84,7 @@ pub fn installed_versions(layout: &Layout, id: &str) -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().join(MARKER).exists())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().join(MARKER).exists())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .collect();
     v.sort_by(|a, b| crate::catalog::cmp_versions(b, a));
@@ -120,6 +120,10 @@ pub fn download_name(c: &Component, v: &Version) -> String {
     format!("{}-{}-{}", c.id, v.version, tail)
 }
 
+fn gone(url: &str) -> String {
+    format!("The publisher no longer offers this version ({url}). Choose \"Check for updates\" on the Components page to get the newer versions.")
+}
+
 fn agent() -> ureq::Agent {
     let tls = native_tls::TlsConnector::new().ok().map(Arc::new);
     let mut b = ureq::AgentBuilder::new()
@@ -134,6 +138,13 @@ fn agent() -> ureq::Agent {
     b.build()
 }
 
+/// Where a file went that is no longer at `url`: PHP moves every release to
+/// `archives` when the next one is out. The SHA-256 stays the same.
+fn moved_to(url: &str) -> Option<String> {
+    let name = url.strip_prefix("https://windows.php.net/downloads/releases/")?;
+    (!name.contains('/')).then(|| format!("https://windows.php.net/downloads/releases/archives/{name}"))
+}
+
 /// Downloads `url` to `dest`, resuming a `.part` file when the server allows it.
 pub fn download(url: &str, dest: &Path, job: &Job) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
@@ -146,7 +157,11 @@ pub fn download(url: &str, dest: &Path, job: &Job) -> Result<(), String> {
     if have > 0 {
         req = req.set("Range", &format!("bytes={have}-"));
     }
-    let resp = match req.call() {
+    let answer = req.call();
+    if let (Err(ureq::Error::Status(404, _)), Some(moved)) = (&answer, moved_to(url)) {
+        return download(&moved, dest, job);
+    }
+    let resp = match answer {
         // The part file already holds everything (or more): start again.
         Err(ureq::Error::Status(416, _)) if have > 0 => {
             let _ = std::fs::remove_file(&part);
@@ -155,9 +170,14 @@ pub fn download(url: &str, dest: &Path, job: &Job) -> Result<(), String> {
         r => r,
     }
     .map_err(|e| match e {
+        ureq::Error::Status(404 | 410, _) => gone(url),
         ureq::Error::Status(code, _) => format!("The server answered {code} for {url}."),
         other => format!("Could not download {url}: {other}"),
     })?;
+    // Some publishers answer with a web page instead of an error.
+    if resp.content_type() == "text/html" {
+        return Err(gone(url));
+    }
     let resumed = resp.status() == 206;
     let len: u64 = resp
         .header("Content-Length")
@@ -363,11 +383,14 @@ pub fn uninstall(layout: &Layout, id: &str, version: &str) -> Result<(), String>
     if !dir.starts_with(layout.bin()) || version.is_empty() || version.contains("..") {
         return Err("Refusing to remove a folder outside the components folder.".into());
     }
-    // Remove the marker first: a half-removed folder must not look installed.
-    let _ = std::fs::remove_file(dir.join(MARKER));
-    std::fs::remove_dir_all(&dir).map_err(|e| {
-        format!("Could not remove {}: {e}. Is a program still using it?", dir.display())
-    })
+    let in_use = |e: std::io::Error| format!("Could not remove {}: {e}. Is a program still using it?", dir.display());
+    // Move it aside first: Windows refuses that while a program in it runs,
+    // and then the version stays complete and installed.
+    let aside = dir.with_file_name(format!(".{version}.removing"));
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::rename(&dir, &aside).map_err(in_use)?;
+    let _ = std::fs::remove_file(aside.join(MARKER));
+    std::fs::remove_dir_all(&aside).map_err(in_use)
 }
 
 /// Starts an install on a background thread.
@@ -411,6 +434,15 @@ pub fn update_catalog(app_dir: &Path, url: &str, current: &Catalog) -> Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn php_releases_are_found_in_the_archive_later() {
+        let v = "https://windows.php.net/downloads/releases/php-8.4.29-nts-Win32-vs17-x64.zip";
+        let a = "https://windows.php.net/downloads/releases/archives/php-8.4.29-nts-Win32-vs17-x64.zip";
+        assert_eq!(moved_to(v).as_deref(), Some(a));
+        assert_eq!(moved_to(a), None, "only once");
+        assert_eq!(moved_to("https://nginx.org/download/nginx-1.30.8.zip"), None);
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sf-inst-{name}-{}", std::process::id()));

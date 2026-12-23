@@ -639,7 +639,9 @@ fn run_job(c: &mut dyn Remote, job: &Job, queue: &SharedQueue, waker: &Waker, st
                     .map_err(|e| Error::Remote(format!("Could not write {}: {e}", local.display())))?;
             }
             progress(offset);
-            c.download(&job.remote, offset, &mut f, &mut progress)?;
+            let got = offset + c.download(&job.remote, offset, &mut f, &mut progress)?;
+            // Some servers close the connection early and still say "done".
+            check_complete(got, source)?;
             Ok(Outcome::Done)
         }
         Direction::Upload => {
@@ -679,6 +681,13 @@ fn run_job(c: &mut dyn Remote, job: &Job, queue: &SharedQueue, waker: &Waker, st
     }
 }
 
+fn check_complete(got: u64, source: u64) -> client::Result<()> {
+    if got < source {
+        return Err(Error::Net(format!("The server ended the transfer early ({got} of {source} bytes).")));
+    }
+    Ok(())
+}
+
 /// Replaces a folder job by jobs for every file inside (folders are created now).
 fn expand_folder(c: &mut dyn Remote, job: &Job, queue: &SharedQueue) -> client::Result<()> {
     let mut items = Vec::new();
@@ -696,6 +705,10 @@ fn expand_folder(c: &mut dyn Remote, job: &Job, queue: &SharedQueue) -> client::
                     let rpath = rjoin(&rdir, &name);
                     let Ok(md) = std::fs::metadata(e.path()) else { continue };
                     if md.is_dir() {
+                        // Not into links: they may lead back up, without end.
+                        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                            continue;
+                        }
                         // An error here usually means "exists"; a real problem shows on upload.
                         let _ = c.mkdir(&rpath);
                         stack.push((e.path(), rpath));
@@ -709,7 +722,7 @@ fn expand_folder(c: &mut dyn Remote, job: &Job, queue: &SharedQueue) -> client::
             std::fs::create_dir_all(&job.local)
                 .map_err(|e| Error::Remote(format!("Could not create {}: {e}", job.local.display())))?;
             for (rel, e) in client::walk_remote(c, &job.remote)? {
-                let local = rel.split('/').fold(job.local.clone(), |p, part| p.join(part));
+                let local = rel.split('/').fold(job.local.clone(), |p, part| p.join(super::local_name(part)));
                 if e.is_dir {
                     let _ = std::fs::create_dir_all(&local);
                 } else {
@@ -739,6 +752,19 @@ mod tests {
         assert_eq!(backoff(1), Duration::from_secs(1));
         assert_eq!(backoff(2), Duration::from_secs(2));
         assert_eq!(backoff(3), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_transfer_that_ended_early_is_tried_again() {
+        assert!(check_complete(100, 100).is_ok() && check_complete(120, 100).is_ok());
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let a = q.add(1, Direction::Download, "C:\\a.zip".into(), "/a.zip".into(), false, 100);
+        q.start(a, now);
+        q.progress(a, 40, now);
+        q.fail(a, &check_complete(40, 100).unwrap_err(), now);
+        let j = q.get(a).unwrap();
+        assert_eq!((&j.state, j.policy), (&State::Queued, Some(Policy::Resume)));
     }
 
     #[test]

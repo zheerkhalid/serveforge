@@ -224,6 +224,22 @@ mod tests {
     }
 
     #[test]
+    fn answers_to_a_client_that_sends_everything_at_once_arrive() {
+        let tmp = store::tests::TempDir::new("mail-pipeline");
+        let h = spawn_servers(&tmp.0, 0, 0, 3).expect("servers start");
+        for _ in 0..40 {
+            let mut s = TcpStream::connect(("127.0.0.1", h.smtp_port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            // More after QUIT: closing with something unread resets.
+            s.write_all(b"EHLO t\r\nQUIT\r\n").unwrap();
+            let _ = s.write_all(b"NOOP\r\n");
+            let mut out = String::new();
+            s.read_to_string(&mut out).expect("the answers, not a reset");
+            assert!(out.contains("221 "), "{out}");
+        }
+    }
+
+    #[test]
     fn end_to_end() {
         let tmp = store::tests::TempDir::new("mail-e2e");
         let h = spawn_servers(&tmp.0, 0, 0, 3).expect("servers start");

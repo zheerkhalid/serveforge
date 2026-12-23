@@ -211,10 +211,7 @@ pub fn restore(app_dir: &Path, path: &Path) -> Result<usize, String> {
         }
         let mut buf = Vec::new();
         e.read_to_end(&mut buf).map_err(|err| format!("The backup is damaged ({name}): {err}"))?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
-        }
-        std::fs::write(&dest, buf).map_err(|err| format!("Could not write {}: {err}", dest.display()))?;
+        crate::util::write_atomic(&dest, &buf).map_err(|err| format!("Could not write {}: {err}", dest.display()))?;
         written += 1;
     }
     Ok(written)

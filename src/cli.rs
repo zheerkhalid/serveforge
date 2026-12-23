@@ -676,8 +676,12 @@ fn db_command(args: &[String]) -> Result<i32, String> {
         }
         "backup" => {
             let stamp = crate::util::stamp_now();
-            for f in db::backup_all(&e.layout, &conn, e.settings.backups.keep, &stamp)? {
+            let (made, failed) = db::backup_all(&e.layout, &conn, e.settings.backups.keep, &stamp)?;
+            for f in made {
                 println!("{}", f.display());
+            }
+            if !failed.is_empty() {
+                return Err(format!("Not backed up:\n{}", failed.join("\n")));
             }
         }
         o => return Err(format!("Unknown db command {o}.\n\n{USAGE}")),

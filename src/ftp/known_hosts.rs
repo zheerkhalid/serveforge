@@ -79,10 +79,7 @@ impl KnownHosts {
 
     /// Loads the store; a missing or damaged file gives an empty store.
     pub fn load(path: &Path) -> KnownHosts {
-        let mut k: KnownHosts = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut k: KnownHosts = crate::util::load_json(path);
         k.path = Some(path.to_path_buf());
         k
     }

@@ -185,6 +185,17 @@ fn punycode(input: &str) -> Option<String> {
     Some(out)
 }
 
+/// Is this another host name both web servers accept: labels of letters,
+/// digits and hyphens, and `*` only as the whole first label? One name they
+/// refuse would keep every site from starting.
+pub fn valid_alias(name: &str) -> bool {
+    let rest = name.strip_prefix("*.").unwrap_or(name);
+    rest.len() <= 253
+        && rest.split('.').all(|l| {
+            !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !l.starts_with('-') && !l.ends_with('-')
+        })
+}
+
 /// Is this a name a user may type for a new site?
 pub fn valid_new_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
@@ -216,17 +227,12 @@ pub struct SiteStore {
 
 impl SiteStore {
     pub fn load(path: &Path) -> SiteStore {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        crate::util::load_json(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self).unwrap_or_default())
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        crate::util::write_atomic(path, json.as_bytes())
             .map_err(|e| format!("Could not save the site settings: {e}"))
     }
 
@@ -237,7 +243,8 @@ impl SiteStore {
             return out;
         };
         for e in rd.flatten() {
-            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            // Also a link or junction to a project that lives elsewhere.
+            if !e.path().is_dir() {
                 continue;
             }
             let fname = e.file_name().to_string_lossy().to_string();

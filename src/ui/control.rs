@@ -32,7 +32,10 @@ pub struct Status {
 pub enum Event {
     Started(String, Result<Vec<u32>, StartError>),
     Stopped(String, Result<(), String>),
-    Statuses(HashMap<String, Status>),
+    /// What every service was doing, and when looking at them began.
+    Statuses(Instant, HashMap<String, Status>),
+    /// Scheduled backups ended: whether anything was saved.
+    BackupDone(bool),
     Note(String, bool),
     /// Something changed on disk (install finished, site created...): rebuild the plan.
     Changed,
@@ -68,6 +71,11 @@ pub struct Controller {
     last_plan: Instant,
     pub notes: Vec<(String, bool)>,
     pub backup_running: bool,
+    /// After a scheduled backup that saved nothing: not again before this.
+    backup_wait: Option<Instant>,
+    /// When services were last started or stopped: a status that is older
+    /// says nothing about them.
+    touched: HashMap<String, Instant>,
 }
 
 impl Controller {
@@ -101,6 +109,8 @@ impl Controller {
             last_plan: Instant::now(),
             notes: Vec::new(),
             backup_running: false,
+            backup_wait: None,
+            touched: HashMap::new(),
         };
         if !demo {
             c.start_poller(ctx.clone());
@@ -134,6 +144,7 @@ impl Controller {
                         Ok(g) => (g.0.clone(), g.1.clone()),
                         Err(_) => return,
                     };
+                    let looked = Instant::now();
                     let mut out = HashMap::new();
                     for s in &list {
                         let st = services::state(&layout, &s.id);
@@ -159,10 +170,10 @@ impl Controller {
                         }
                         out.insert(s.id.clone(), status);
                     }
-                    if tx.send(Event::Statuses(out)).is_err() {
+                    if tx.send(Event::Statuses(looked, out)).is_err() {
                         return;
                     }
-                    ctx.request_repaint();
+                    crate::tray::wake_ui(&ctx);
                     std::thread::sleep(Duration::from_millis(1500));
                 }
             })
@@ -212,6 +223,7 @@ impl Controller {
             match ev {
                 Event::Started(id, r) => {
                     self.busy.remove(&id);
+                    self.touched.insert(id.clone(), Instant::now());
                     self.problems.retain(|p| p.service != id);
                     match r {
                         Ok(_) => {
@@ -227,12 +239,27 @@ impl Controller {
                 }
                 Event::Stopped(id, r) => {
                     self.busy.remove(&id);
+                    self.touched.insert(id.clone(), Instant::now());
                     if let Err(e) = r {
                         self.notes.push((e, true));
                     }
                 }
-                Event::Statuses(map) => {
-                    self.status = map;
+                Event::Statuses(looked, map) => {
+                    for (id, s) in map {
+                        if is_news(self.touched.get(&id), looked) {
+                            self.status.insert(id, s);
+                        }
+                    }
+                    self.status.retain(|id, _| self.services.iter().any(|s| &s.id == id));
+                }
+                Event::BackupDone(saved) => {
+                    self.backup_running = false;
+                    if saved {
+                        settings.backups.last_run = crate::sys::now_unix();
+                        settings_changed = true;
+                    } else {
+                        self.backup_wait = Instant::now().checked_add(Duration::from_secs(3600));
+                    }
                 }
                 Event::Note(t, e) => self.notes.push((t, e)),
                 Event::Changed => self.refresh_plan(settings),
@@ -484,7 +511,7 @@ impl Controller {
     /// Runs the scheduled database backups when they are due (on a thread).
     fn run_due_backups(&mut self, settings: &mut Settings) -> bool {
         let b = &settings.backups;
-        if !b.enabled || self.backup_running {
+        if !b.enabled || self.backup_running || self.backup_wait.is_some_and(|t| Instant::now() < t) {
             return false;
         }
         let now = crate::sys::now_unix();
@@ -498,36 +525,64 @@ impl Controller {
         if engines.is_empty() {
             return false;
         }
-        settings.backups.last_run = now;
         self.backup_running = true;
         let layout = self.plan.layout.clone();
         let s = settings.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let stamp = crate::util::stamp_now();
-            let mut n = 0;
+            let (mut n, mut whole) = (0, true);
             for e in engines {
                 if let Some(conn) = crate::db::Conn::new(&layout, &s, e) {
                     match crate::db::backup_all(&layout, &conn, s.backups.keep, &stamp) {
-                        Ok(files) => n += files.len(),
+                        Ok((files, failed)) => {
+                            n += files.len();
+                            whole &= failed.is_empty();
+                            for f in failed {
+                                let _ = tx.send(Event::Note(format!("{} database not backed up: {f}", e.label()), true));
+                            }
+                        }
                         Err(err) => {
+                            whole = false;
                             let _ = tx.send(Event::Note(format!("Backup of {} failed: {err}", e.label()), true));
                         }
                     }
                 }
             }
-            let _ = tx.send(Event::Note(format!("Scheduled backup finished: {n} database(s)."), false));
+            if n > 0 || whole {
+                let _ = tx.send(Event::Note(format!("Scheduled backup finished: {n} database(s)."), false));
+            }
+            // Something was saved (or there is nothing to save): due again
+            // after the chosen time. Otherwise it is tried again in an hour.
+            let _ = tx.send(Event::BackupDone(n > 0 || whole));
             let _ = tx.send(Event::Changed);
         });
-        true
-    }
-
-    pub fn backup_finished(&mut self) {
-        self.backup_running = false;
+        false
     }
 
     /// Sends a message to the controller's own queue (for helper threads of the pages).
     pub fn sender(&self) -> Sender<Event> {
         self.tx.clone()
+    }
+}
+
+/// Does a status looked up at `looked` say anything about a service that was
+/// last started or stopped at `touched`? An older one shows it as stopped,
+/// which was taken for a crash.
+fn is_news(touched: Option<&Instant>, looked: Instant) -> bool {
+    touched.is_none_or(|t| looked >= *t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_from_before_a_start_is_no_crash() {
+        let before = Instant::now();
+        let started = before + Duration::from_millis(5);
+        assert!(!is_news(Some(&started), before));
+        assert!(is_news(Some(&started), started + Duration::from_millis(1)));
+        assert!(is_news(None, before));
     }
 }

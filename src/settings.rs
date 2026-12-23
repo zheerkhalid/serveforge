@@ -232,21 +232,14 @@ pub fn portable_dir() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(dir.join("serveforge.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let mut s: Settings = crate::util::load_json(&dir.join("serveforge.json"));
         s.sanitize();
         s
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Could not save settings: {e}"))?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = dir.join("serveforge.json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| format!("Could not save settings: {e}"))?;
-        std::fs::rename(&tmp, dir.join("serveforge.json"))
-            .map_err(|e| format!("Could not save settings: {e}"))
+        crate::util::write_atomic(&dir.join("serveforge.json"), json.as_bytes()).map_err(|e| format!("Could not save settings: {e}"))
     }
 
     /// Brings hand-edited values back into range.
@@ -257,15 +250,23 @@ impl Settings {
         self.mail_keep = self.mail_keep.clamp(50, 100_000);
         self.autostart.sort();
         self.autostart.dedup();
-        for p in [
-            &mut self.ports.http,
-            &mut self.ports.https,
-            &mut self.ports.mysql,
-            &mut self.ports.postgres,
-            &mut self.ports.smtp,
+        let d = Ports::default();
+        let p = &mut self.ports;
+        for (port, default) in [
+            (&mut p.http, d.http),
+            (&mut p.https, d.https),
+            (&mut p.http_internal, d.http_internal),
+            (&mut p.mysql, d.mysql),
+            (&mut p.postgres, d.postgres),
+            (&mut p.redis, d.redis),
+            (&mut p.smtp, d.smtp),
+            (&mut p.mail_web, d.mail_web),
+            (&mut p.php_base, d.php_base),
+            (&mut p.share_base, d.share_base),
+            (&mut p.ftp_server, d.ftp_server),
         ] {
-            if *p == 0 {
-                *p = 1;
+            if *port == 0 {
+                *port = default;
             }
         }
     }

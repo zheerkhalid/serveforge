@@ -196,7 +196,7 @@ impl SitesPage {
             if due && self.hosts_task.is_none() {
                 self.hosts_checked = Some(Instant::now());
                 self.hosts_task = Some(Task::spawn(ctx, || {
-                    std::fs::read_to_string(crate::hosts::system_hosts_path()).ok().map(|t| crate::hosts::managed_names(&t))
+                    crate::hosts::read_text(&crate::hosts::system_hosts_path()).ok().map(|t| crate::hosts::managed_names(&t))
                 }));
             }
         }

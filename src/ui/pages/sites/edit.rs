@@ -56,7 +56,7 @@ pub fn validate(base: &SiteOptions, d: &Draft) -> Result<SiteOptions, String> {
     o.https = d.https;
     let mut aliases = Vec::new();
     for a in d.aliases.split([',', ' ', ';', '\n']).map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty()) {
-        if !a.chars().all(|c| c.is_ascii_alphanumeric() || ".-*".contains(c)) || a.starts_with('.') || a.ends_with('.') {
+        if !crate::sites::valid_alias(&a) {
             return Err(format!("\"{a}\" is not a host name. Use letters, digits, dots and hyphens (*.name for subdomains)."));
         }
         if !aliases.contains(&a) {

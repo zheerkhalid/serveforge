@@ -5,9 +5,9 @@
 //! the child process only).
 
 use crate::paths::Layout;
-use crate::services::{self, run_tool, TempFile};
+use crate::services::{self, run_tool_with, TempFile};
 use crate::settings::Settings;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -130,14 +130,16 @@ impl Conn {
     /// Runs SQL and returns the result table.
     pub fn query(&self, db: Option<&str>, sql: &str) -> Result<Table, String> {
         let (mut args, env, _tmp) = self.auth();
-        // psql reads its arguments in the ANSI code page, which loses Kurdish,
-        // Arabic and other text: the SQL goes through a UTF-8 file instead.
-        let mut _sql_file: Option<TempFile> = None;
+        // The clients read their arguments in the ANSI code page, which loses
+        // Kurdish, Arabic and other text, and other programs can read command
+        // lines (new passwords are in the SQL): it goes through a UTF-8 file.
+        let f = self.tmp.join(format!("query-{}.sql", crate::sys::random_token(10)));
+        let _ = std::fs::create_dir_all(&self.tmp);
+        let sql_file = TempFile(f.clone());
+        std::fs::write(&f, sql).map_err(|e| format!("Could not write a temporary file: {e}"))?;
+        let mut input = None;
         match self.engine {
             Engine::Postgres => {
-                let f = self.tmp.join(format!("query-{}.sql", crate::sys::random_token(10)));
-                let _ = std::fs::create_dir_all(&self.tmp);
-                std::fs::write(&f, sql).map_err(|e| format!("Could not write a temporary file: {e}"))?;
                 args.extend([
                     "-d".into(),
                     db.unwrap_or("postgres").to_string(),
@@ -157,20 +159,19 @@ impl Conn {
                     "-f".into(),
                     f.to_string_lossy().to_string(),
                 ]);
-                _sql_file = Some(TempFile(f));
             }
             _ => {
                 args.extend(["--batch".into(), "--column-names".into()]);
                 if let Some(d) = db {
                     args.push(format!("--database={d}"));
                 }
-                args.push("-e".into());
-                args.push(sql.to_string());
+                input = Some(f.as_path());
             }
         }
-        let (ok, out) = run_tool(&self.client(), &args, &self.bin, &env, Duration::from_secs(120))?;
+        let (ok, out) = run_tool_with(&self.client(), &args, &self.bin, &env, Duration::from_secs(120), input)?;
+        drop(sql_file);
         if !ok {
-            return Err(clean_error(&out));
+            return Err(clean_error(&without_echo(&out, &f)));
         }
         Ok(match self.engine {
             Engine::Postgres => parse_pg(&out),
@@ -199,7 +200,7 @@ impl Conn {
     }
 
     pub fn create_database(&self, name: &str) -> Result<(), String> {
-        valid_identifier(name)?;
+        valid_new_identifier(name)?;
         match self.engine {
             Engine::Postgres => self.exec(None, &format!("CREATE DATABASE {} ENCODING 'UTF8'", pg_ident(name))),
             _ => self.exec(None, &format!("CREATE DATABASE {} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", my_ident(name))),
@@ -227,7 +228,7 @@ impl Conn {
 
     /// Creates a login with full rights on one database (or on all when `db` is empty).
     pub fn create_user(&self, name: &str, password: &str, db: &str) -> Result<(), String> {
-        valid_identifier(name)?;
+        valid_new_identifier(name)?;
         if !db.is_empty() {
             valid_identifier(db)?;
         }
@@ -312,7 +313,7 @@ impl Conn {
     /// The first rows of a table (for the built-in browser).
     pub fn rows(&self, db: &str, table: &str, limit: u32, offset: u32) -> Result<Table, String> {
         let t = match self.engine {
-            Engine::Postgres => table.split('.').map(pg_ident).collect::<Vec<_>>().join("."),
+            Engine::Postgres => table.splitn(2, '.').map(pg_ident).collect::<Vec<_>>().join("."),
             _ => my_ident(table),
         };
         self.query(Some(db), &format!("SELECT * FROM {t} LIMIT {limit} OFFSET {offset}"))
@@ -353,7 +354,9 @@ pub fn parse_mysql_batch(out: &str) -> Table {
         }
         Some(r)
     };
-    let mut lines = out.lines().filter(|l| !l.starts_with("Warning") && !l.starts_with("mysql: [Warning]") && !l.starts_with("mariadb: "));
+    // Messages of the client itself come before the column names; a row may
+    // start with the same words.
+    let mut lines = out.lines().skip_while(|l| l.starts_with("Warning: ") || l.starts_with("mysql: ") || l.starts_with("mariadb: "));
     let Some(head) = lines.next() else {
         return Table::default();
     };
@@ -374,6 +377,27 @@ pub fn parse_pg(out: &str) -> Table {
         columns: head.trim_start_matches(['\n', '\r']).split('\u{1f}').map(|s| s.to_string()).collect(),
         rows: recs.map(|r| r.trim_start_matches(['\n', '\r']).split('\u{1f}').map(cell).collect()).collect(),
     }
+}
+
+/// Drops what the clients add when the SQL comes from a file: MariaDB and
+/// MySQL repeat the statement (it may hold a password) between two lines of
+/// hyphens, psql names the file.
+fn without_echo(out: &str, file: &Path) -> String {
+    let mut text = out.replace("\r\n", "\n");
+    const RULE: &str = "--------------\n";
+    while let Some(a) = text.find(RULE) {
+        let Some(b) = text[a + RULE.len()..].find(RULE) else { break };
+        text.replace_range(a..a + 2 * RULE.len() + b, "");
+    }
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    text.lines()
+        .map(|l| match l.strip_prefix("psql:").and_then(|r| r.split_once(name.as_str())) {
+            // `:1: ERROR: ...`
+            Some((_, rest)) if !name.is_empty() => rest.splitn(3, ':').nth(2).unwrap_or(rest).trim_start(),
+            _ => l,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn clean_error(out: &str) -> String {
@@ -397,6 +421,15 @@ pub fn valid_identifier(name: &str) -> Result<(), String> {
         return Err("Use letters, digits, _ and - only.".into());
     }
     Ok(())
+}
+
+/// Names of new databases and users: the tools would take one that starts
+/// with a hyphen for an option.
+fn valid_new_identifier(name: &str) -> Result<(), String> {
+    if name.starts_with('-') {
+        return Err("A name cannot start with a hyphen.".into());
+    }
+    valid_identifier(name)
 }
 
 pub fn my_ident(s: &str) -> String {
@@ -541,6 +574,8 @@ pub fn export_blocking(conn: &Conn, db: &str, file: &Path, t: &Transfer) -> Resu
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     let part = file.with_extension("part");
+    let out = std::fs::File::create(&part).map_err(|e| format!("Could not write {}: {e}", part.display()))?;
+    let _part = TempFile(part.clone());
     let mut cmd = crate::sys::hidden_command(conn.dump_tool());
     cmd.args(&args).current_dir(&conn.bin).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in &env {
@@ -555,32 +590,41 @@ pub fn export_blocking(conn: &Conn, db: &str, file: &Path, t: &Transfer) -> Resu
         }
         s
     });
-    let out = std::fs::File::create(&part).map_err(|e| format!("Could not write {}: {e}", part.display()))?;
     let gz = file.to_string_lossy().to_lowercase().ends_with(".gz");
-    let mut writer: Box<dyn Write> = if gz {
-        Box::new(flate2::write::GzEncoder::new(out, flate2::Compression::default()))
-    } else {
-        Box::new(std::io::BufWriter::new(out))
-    };
     let mut stdout = child.stdout.take().ok_or("No output from the export.")?;
     let mut reader = Counting { inner: &mut stdout, done: t.done.clone(), cancel: t.cancel.clone() };
-    let copied = std::io::copy(&mut reader, &mut writer);
-    let flushed = writer.flush();
-    drop(writer);
-    if copied.is_err() {
+    let written = write_dump(&mut reader, out, gz);
+    if written.is_err() {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let err = err_thread.join().unwrap_or_default();
-    if copied.is_err() || flushed.is_err() || !status.success() {
-        let _ = std::fs::remove_file(&part);
-        if t.cancel.load(Ordering::Relaxed) {
-            return Err("Export cancelled.".into());
-        }
+    if t.cancel.load(Ordering::Relaxed) {
+        return Err("Export cancelled.".into());
+    }
+    if let Err(e) = written {
+        return Err(format!("Could not write {}: {e}", file.display()));
+    }
+    if !status.success() {
         return Err(format!("The export failed:\n{}", clean_error(&err)));
     }
     std::fs::rename(&part, file).map_err(|e| e.to_string())?;
     Ok(format!("Exported {db} to {}.", file.display()))
+}
+
+/// Copies a dump to a file, packed or not, until it is safely on the disk.
+fn write_dump(from: &mut dyn Read, out: std::fs::File, gz: bool) -> std::io::Result<()> {
+    let out = std::io::BufWriter::new(out);
+    let out = if gz {
+        let mut w = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+        std::io::copy(from, &mut w)?;
+        w.finish()?
+    } else {
+        let mut w = out;
+        std::io::copy(from, &mut w)?;
+        w
+    };
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()
 }
 
 // --------------------------------------------------------------------------------------
@@ -591,24 +635,30 @@ pub fn backup_dir(layout: &Layout, engine: Engine) -> PathBuf {
     layout.backups().join(engine.id())
 }
 
-/// Backs up every user database of a server; keeps the newest `keep` per database.
-pub fn backup_all(layout: &Layout, conn: &Conn, keep: u32, stamp: &str) -> Result<Vec<PathBuf>, String> {
+/// Backs up every user database of a server; keeps the newest `keep` per
+/// database. One that fails does not stop the others: the files made come
+/// back with what went wrong.
+pub fn backup_all(layout: &Layout, conn: &Conn, keep: u32, stamp: &str) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let dir = backup_dir(layout, conn.engine);
-    let mut made = Vec::new();
+    let (mut made, mut failed) = (Vec::new(), Vec::new());
     for (db, _) in conn.databases()? {
-        if conn.engine.system_databases().contains(&db.as_str()) || valid_identifier(&db).is_err() {
+        if conn.engine.system_databases().contains(&db.as_str()) {
             continue;
         }
         let f = dir.join(format!("{db}-{stamp}.sql.gz"));
-        export_blocking(conn, &db, &f, &Transfer::default()).map(|_| made.push(f))?;
-        prune(&dir, &db, keep);
+        match valid_new_identifier(&db).and_then(|_| export_blocking(conn, &db, &f, &Transfer::default())) {
+            Ok(_) => {
+                made.push(f);
+                prune(&dir, &db, keep);
+            }
+            Err(e) => failed.push(format!("{db}: {e}")),
+        }
     }
-    Ok(made)
+    Ok((made, failed))
 }
 
 /// Deletes the oldest backups of one database beyond `keep`.
 pub fn prune(dir: &Path, db: &str, keep: u32) {
-    let prefix = format!("{db}-");
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -618,9 +668,8 @@ pub fn prune(dir: &Path, db: &str, keep: u32) {
             p.file_name()
                 .map(|n| {
                     let n = n.to_string_lossy();
-                    n.starts_with(&prefix)
-                        && n.ends_with(".sql.gz")
-                        && n[prefix.len()..].chars().next().is_some_and(|c| c.is_ascii_digit())
+                    // `shop-20260101-000000.sql.gz`, not `shop-2-2026...`.
+                    crate::ui::pages::databases::parse_backup_name(&n).is_some_and(|(d, _)| d == db)
                 })
                 .unwrap_or(false)
         })
@@ -646,6 +695,42 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_look_like_client_messages_are_kept() {
+        let t = parse_mysql_batch("mysql: [Warning] Using a password\nWarning: old name\ntext\nWarning: hot\nmysql: a row\n");
+        assert_eq!(t.columns, vec!["text"]);
+        assert_eq!(t.rows.len(), 2);
+    }
+
+    #[test]
+    fn packed_dumps_are_whole_and_write_errors_are_reported() {
+        let d = std::env::temp_dir().join(format!("sf-dump-{}", crate::sys::random_token(8)));
+        std::fs::create_dir_all(&d).unwrap();
+        let text = "INSERT INTO t VALUES (1);\n".repeat(5000);
+        for gz in [true, false] {
+            let f = d.join("x");
+            write_dump(&mut text.as_bytes(), std::fs::File::create(&f).unwrap(), gz).unwrap();
+            let mut back = String::new();
+            let file = std::fs::File::open(&f).unwrap();
+            let _ = if gz { flate2::read::GzDecoder::new(file).read_to_string(&mut back) } else { { file }.read_to_string(&mut back) };
+            assert!(back == text, "gz={gz}");
+            // A file that cannot be written: even a tiny dump that fits into
+            // the buffers must not count as saved.
+            let read_only = std::fs::File::open(&f).unwrap();
+            assert!(write_dump(&mut &b"x"[..], read_only, gz).is_err(), "gz={gz}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn errors_do_not_repeat_the_statement() {
+        let f = Path::new("D:\\sf\\tmp\\query-Qb9.sql");
+        let m = "--------------\r\nALTER USER x IDENTIFIED BY 'secret'\r\n--------------\r\nERROR 1054 (42S22) at line 1: no\r\n";
+        assert_eq!(clean_error(&without_echo(m, f)), "ERROR 1054 (42S22) at line 1: no");
+        let p = "psql:D:/sf/tmp/query-Qb9.sql:1: ERROR:  column \"nope\" does not exist\nLINE 1: SELECT nope\n";
+        assert_eq!(clean_error(&without_echo(p, f)), "ERROR:  column \"nope\" does not exist\nLINE 1: SELECT nope");
+    }
+
+    #[test]
     fn pg_parsing() {
         let out = "datname\u{1f}size\u{1e}shop\u{1f}8000\u{1e}empty\u{1f}\u{1}\n";
         let t = parse_pg(out);
@@ -663,6 +748,7 @@ mod tests {
         assert!(valid_identifier("shop_db-2").is_ok());
         assert!(valid_identifier("shop; DROP").is_err());
         assert!(valid_identifier("").is_err());
+        assert!(valid_new_identifier("-shop").is_err() && valid_new_identifier("shop-2").is_ok());
     }
 
     #[test]
@@ -674,10 +760,14 @@ mod tests {
             std::fs::write(d.join(format!("shop-{s}.sql.gz")), "x").unwrap();
         }
         std::fs::write(d.join("shop-old-20250101-000000.sql.gz"), "x").unwrap();
+        std::fs::write(d.join("shop-2-20250101-000000.sql.gz"), "x").unwrap();
+        // Any name may be in there.
+        std::fs::write(d.join("داتابەیسی پڕۆژە.sql.gz"), "x").unwrap();
         prune(&d, "shop", 2);
         assert!(!d.join("shop-20260101-000000.sql.gz").exists());
         assert!(d.join("shop-20260103-000000.sql.gz").exists());
         assert!(d.join("shop-old-20250101-000000.sql.gz").exists(), "another database's backups stay");
+        assert!(d.join("shop-2-20250101-000000.sql.gz").exists(), "also when its name goes on with a digit");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
